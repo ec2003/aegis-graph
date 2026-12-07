@@ -1,0 +1,14 @@
+# Normalise line endings. This repository is developed on Windows and CI runs on Linux;
+# without this, every Markdown diff becomes a whole-file change.
+* text=auto eol=lf
+
+*.md   text eol=lf
+*.json text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.py   text eol=lf
+*.ps1  text eol=crlf
+
+*.png  binary
+*.pdf  binary
+*.parquet binary

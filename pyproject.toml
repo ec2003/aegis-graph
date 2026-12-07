@@ -1,0 +1,23 @@
+[project]
+name = "aegis-graph"
+version = "0.1.0"
+description = "Enterprise hybrid Graph RAG and agentic analytics: verifiable, multi-hop answers over documents, entities and tables."
+readme = "README.md"
+authors = [
+    { name = "ec2003", email = "hieu040390@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ec2003/aegis-graph"
+Documentation = "https://github.com/ec2003/aegis-graph/blob/main/docs/README.md"
+Changelog = "https://github.com/ec2003/aegis-graph/blob/main/CHANGELOG.md"
+Security = "https://github.com/ec2003/aegis-graph/blob/main/SECURITY.md"
+
+[project.scripts]
+aegis-graph = "aegis_graph:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
