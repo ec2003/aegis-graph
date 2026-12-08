@@ -1,1 +1,150 @@
-# aegis-graph
+# AegisGraph
+
+**Enterprise hybrid Graph RAG and agentic analytics.** Ingest messy document batches
+(PDF, DOCX, XLSX, PPTX, CSV, images) and ask multi-hop questions across text, entities and
+tabular figures — with sentence-level, click-to-verify provenance and strict tenant isolation.
+
+> **Status: specification only.** This repository is a **v1.0 design baseline**. No
+> functional code exists yet: `src/aegis_graph/` currently contains a single placeholder
+> entry point. Every document in [`docs/`](docs/README.md) is marked
+> `Design Baseline v1.0 — NOT IMPLEMENTED`. See [Roadmap](#roadmap) for what is missing.
+
+---
+
+## Why this exists
+
+Most "chat with your documents" systems fail four tests an enterprise actually applies:
+
+| Failure | AegisGraph's answer |
+| :--- | :--- |
+| "How do I know the answer is right?" | Every sentence carries `evidence_ids`; each resolves to a PDF bounding box, a `safe_sql` statement, or a graph path. A local NLI model scores entailment before the answer is returned. |
+| "It can't count." | Tables are extracted to Parquet and aggregated by sandboxed DuckDB SQL, not estimated from prose. |
+| "It can't connect facts across documents." | A knowledge graph supplies the joins; multi-hop questions are answered by a bounded planner/verifier loop. |
+| "My data leaked." | Tenant-scoped presigned uploads, PostgreSQL row-level security, path-wide ACL filtering in the graph, and explicit-deny semantics. |
+
+The design's distinguishing property is that **it degrades honestly**: an unanswerable
+question produces a structured abstention naming the missing facts, never a plausible guess.
+
+## Architecture at a glance
+
+```mermaid
+flowchart LR
+    U["Web App<br/>bbox highlighter<br/>SQL & subgraph drawers"] --> API["FastAPI<br/>JWT · SecurityContext · SSE"]
+    API --> CACHE["4-layer cache<br/>corpus_epoch invalidation"]
+    CACHE --> AGENT["LangGraph agent<br/>adaptive router"]
+    AGENT --> GRAPH["Neo4j<br/>path-ACL traversal · PPR"]
+    AGENT --> SQL["DuckDB sandbox<br/>sqlglot AST · no external access"]
+    AGENT --> NLI["DeBERTa NLI auditor<br/>+ output sanitizer"]
+    NLI --> API
+    S3["S3 / MinIO<br/>raw · assets · Parquet"] --> ING["Quarantine → Docling<br/>VLM → entity resolution"]
+    ING --> PG[("PostgreSQL 16<br/>system of record · outbox")]
+    PG --> GRAPH
+```
+
+Full component, request-flow and lifecycle diagrams:
+[`docs/Architecture.md`](docs/Architecture.md). Store ownership is fixed by
+[ADR-0001](docs/adr/0001-hybrid-multi-store-architecture.md).
+
+**Stack:** Python 3.12 · FastAPI · LangGraph · Docling · PostgreSQL 16 · Neo4j 5.20 ·
+DuckDB · S3/MinIO · Redis Stack/Valkey · Celery · Langfuse.
+
+---
+
+## Documentation
+
+Read [`docs/README.md`](docs/README.md) first — it is the index and owns the
+single-source-of-truth matrix.
+
+| Document | What it answers |
+| :--- | :--- |
+| [AegisGraph.md](docs/AegisGraph.md) | What the product is, scope, decision register |
+| [SRS.md](docs/SRS.md) | What the system must do — FR/NFR with thresholds and acceptance criteria |
+| [SyRS.md](docs/SyRS.md) | Where it runs — sizing, network zones, pinned models, DR targets |
+| [Architecture.md](docs/Architecture.md) | How the components fit together |
+| [TDD.md](docs/TDD.md) | How each mechanism works — ingestion, entity resolution, orchestration, guardrails |
+| [API Documentation.md](docs/API%20Documentation.md) | HTTP + SSE contract, error envelope |
+| [Source Code Documentation.md](docs/Source%20Code%20Documentation.md) | Target repo layout, module contracts, configuration |
+| [Database Design.md](docs/Database%20Design.md) | **Schema of record** — all DDL, indexes, RLS policies |
+| [WBS.md](docs/WBS.md) | Work breakdown, sprints, acceptance |
+| [GLOSSARY.md](docs/GLOSSARY.md) | Every domain term |
+| [TRACEABILITY.md](docs/TRACEABILITY.md) | Requirement → design → work → table → endpoint → test |
+| [TESTING.md](docs/TESTING.md) · [OPERATIONS.md](docs/OPERATIONS.md) · [THREAT-MODEL.md](docs/THREAT-MODEL.md) · [DATA-PRIVACY.md](docs/DATA-PRIVACY.md) | Test strategy, runbooks, security, privacy |
+| [docs/adr/](docs/adr/README.md) | Binding decisions with rationale |
+
+### Validating the documentation
+
+```bash
+pwsh -File scripts/check-docs.ps1
+```
+
+Offline, standard-library only. Fails on leaked Markdown escapes, unbalanced code fences,
+broken relative links, a document missing from the index, or a missing document-control banner.
+It exists because the v1.0 baseline shipped 668 leaked escapes, zero SQL code fences and no
+cross-links at all.
+
+---
+
+## Repository layout
+
+```plaintext
+aegis-graph/
+├── README.md                  # you are here
+├── CONTRIBUTING.md            # workflow, conventions, definition of done
+├── SECURITY.md                # vulnerability disclosure + security invariants
+├── CHANGELOG.md               # released changes (Keep a Changelog)
+├── CODE_OF_CONDUCT.md
+├── .env.example               # the environment contract, executable
+├── docs/                      # the specification set (see docs/README.md)
+│   └── adr/                   # architecture decision records
+├── .github/workflows/         # docs.yml — documentation integrity gate
+├── scripts/
+│   └── check-docs.ps1         # documentation integrity gate
+└── src/aegis_graph/           # placeholder package (nothing implemented)
+```
+
+The **target** application layout — `apps/api`, `apps/worker`, `packages/core`, `prompts/`,
+`evals/`, `tests/`, `docker/` — is specified in
+[Source Code Documentation.md](docs/Source%20Code%20Documentation.md) §6.1 and is not yet
+created. That gap is deliberate and tracked in the roadmap below.
+
+---
+
+## Roadmap
+
+| Phase | State | Evidence |
+| :--- | :--- | :--- |
+| Design baseline v1.0 | **Done** | This documentation suite |
+| Scaffolding: target layout, CI, containers, local compose | Not started | [WBS 1.2](docs/WBS.md) |
+| Vertical slice: ingest → index → single-hop answer with citations | Not started | [WBS Sprint 1–2](docs/WBS.md) |
+| Multi-hop planner/verifier + SQL sandbox | Not started | [WBS Sprint 3](docs/WBS.md) |
+| NLI audit, symbolic guardrails, eval gate in CI | Not started | [WBS Sprint 4](docs/WBS.md) |
+| Verification UI + admin console | Not started | [WBS Sprint 5](docs/WBS.md) |
+| Security hardening, canary, HITL flywheel | Not started | [WBS Sprint 6](docs/WBS.md) |
+
+Known documentation gaps — no tutorial, no `openapi.yaml`, no UI specification, no
+eval-dataset schema — are listed in
+[`docs/README.md` §6](docs/README.md#6-known-documentation-gaps).
+
+---
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md). Documentation changes are held to the same review
+standard as code: the [documentation conventions](docs/README.md#4-documentation-conventions)
+are enforced by `scripts/check-docs.ps1`, and any normative change needs a review plus a
+`CHANGELOG.md` entry.
+
+For a new binding technical decision, add an ADR in [`docs/adr/`](docs/adr/README.md) rather
+than editing a decision in place.
+
+## Security
+
+Do not open a public issue for a vulnerability. See [`SECURITY.md`](SECURITY.md) for the
+private reporting channel, scope, and the architectural invariants that must never be weakened:
+tenant isolation, `SecurityContext` injection, prompt spotlighting, SQL AST allowlisting, and
+output sanitisation.
+
+## License
+
+[Apache-2.0](LICENSE). Copyright the AegisGraph contributors.
+
