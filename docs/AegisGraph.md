@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -75,6 +75,9 @@ permitted to contradict these.**
 | Which LLM/VLM providers, and is "pin every model" enforceable? | [ADR-0005](adr/0005-model-pinning-and-provider-policy.md): six pinned model roles behind one gateway; aliases fail startup |
 | Docker Compose / single-cluster Kubernetes, or multi-tenant cloud SaaS? At what scale? | [ADR-0006](adr/0006-deployment-baseline.md): Compose for dev, single-cluster Kubernetes for prod v1; ≤50 tenants, ≤50 concurrent sessions |
 | Which compliance regimes shape the SyRS: SOC 2, GDPR, HIPAA, air-gapped? | [ADR-0007](adr/0007-compliance-baseline.md): GDPR + SOC 2 at v1; HIPAA and air-gap as tenant profiles |
+| How do explicit-deny ACLs project to Neo4j, and how does the PII vault avoid breaking ER/retrieval? | [ADR-0008](adr/0008-acl-projection-and-pii-vault.md): `allowed_principals` + `denied_principals` in Neo4j; keyed `HMAC-SHA256` tokens backed by `pii_vault_mappings` |
+| How are SQL/graph citations FK-locked, and how do anti-DDoS delete retention and GDPR erasure coexist? | [ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md): global `evidence_id` UUIDs + `claim_citations` FK to chunk/table; 30-day soft-delete grace vs in-place GDPR tombstoning |
+| How does DuckDB disable external access over presigned Parquet, and is in-process Python permitted? | [ADR-0010](adr/0010-python-sandbox-and-duckdb-isolation.md): bounded `TEMP TABLE` materialization before `enable_external_access=false`; DuckDB-only v1 (no in-process Python) |
 
 ## 4. What "done" means
 

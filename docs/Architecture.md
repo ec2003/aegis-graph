@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-ARC-003 (3 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-ARC-003 (3 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -30,8 +30,8 @@ flowchart TB
 
     subgraph Ingestion["Asynchronous ingestion & governance plane"]
         QScan["Quarantine worker<br/>magic bytes · zip-bomb ratio · ClamAV"]
-        Parse["Heavy ML worker<br/>Docling layout · VLM captions · Presidio PII vault"]
-        Index["Indexer & entity resolver<br/>contextual chunks · Parquet export · bi-temporal ER"]
+        Parse["Heavy ML worker<br/>Docling layout · VLM captions · HMAC PII vault"]
+        Index["Indexer & entity resolver<br/>parent-child chunks · Parquet export · bi-temporal ER"]
         Outbox["Outbox relay & nightly reconciler"]
     end
 
@@ -40,8 +40,8 @@ flowchart TB
         Router["Adaptive complexity router & query rewriter"]
         FastPath["Fast single-hop path<br/>vector + BM25 + rerank"]
         MultiHop["Multi-hop planner / verifier loop"]
-        Duck["Sandboxed DuckDB SQL<br/>sqlglot AST · external_access=false"]
-        GraphRet["Neo4j ACL retriever<br/>path-wide role filter · PPR"]
+        Duck["Sandboxed DuckDB SQL<br/>sqlglot AST · TEMP TABLE cap · external_access=false"]
+        GraphRet["Neo4j ACL retriever<br/>principal explicit-deny · PPR"]
         Synth["Spotlighting synthesizer<br/>DeBERTa NLI auditor · output sanitizer"]
     end
 
@@ -132,8 +132,8 @@ sequenceDiagram
 flowchart LR
     U["Upload v2 / delete request"] --> PG1[("Postgres transaction<br/>update documents + insert outbox")]
     PG1 --> W{"Event type?"}
-    W -->|DOC_SUPERSEDED| WTR["1. Ingest and index v2 completely<br/>2. Retract v1 document_id from Neo4j<br/>3. Delete v1 Parquet and chunks"]
-    W -->|DOC_DELETED| GC["1. Remove doc_123 from source_doc_ids<br/>2. Delete nodes/edges where the array is empty<br/>3. Purge S3 objects and Parquet"]
+    W -->|DOC_SUPERSEDED| WTR["1. Ingest and index v2 completely<br/>2. Retract v1 version_id from Neo4j<br/>3. Delete v1 Parquet and chunks"]
+    W -->|DOC_DELETED| GC["1. Soft-delete: hide access & purge Neo4j (30-day grace)<br/>2. Re-upload identical SHA-256 restores without re-parse<br/>3. On GDPR erase / expiry: purge S3 & tombstone chunks"]
     WTR --> EP["Atomic Redis<br/>INCR tenant:id:corpus_epoch"]
     GC --> EP
     EP --> DONE["Stale tool and semantic caches<br/>invalidated in O(1)"]

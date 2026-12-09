@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRS-001 (1 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRS-001 (1 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -95,7 +95,7 @@ with sentence-level, verifiable provenance and zero cross-tenant leakage.
 | FR-01 | Secure, quarantined, multi-format ingestion | Must |
 | FR-02 | Multi-store indexing with versioned lifecycle | Must |
 | FR-03 | Adaptive hybrid retrieval (fast path vs multi-hop) | Must |
-| FR-04 | Sandboxed agentic SQL and optional Python analytics | Must |
+| FR-04 | Sandboxed agentic SQL analytics (Python deferred to v2/microVM) | Must |
 | FR-05 | Claim-level citation audit, verification payloads, abstention | Must |
 | FR-06 | Multi-turn memory and SSE streaming | Must |
 | FR-07 | 4-layer caching with O(1) invalidation | Must |
@@ -141,9 +141,9 @@ methods are in §7 — a requirement without a passing criterion is not met.
 | ID | Category | Requirement |
 | :--- | :--- | :--- |
 | **FR-01** | Secure multi-format ingestion | The system **shall** issue tenant-scoped presigned S3 upload URLs, verify file magic bytes, enforce ZIP/XML decompression ceilings, scan uploads with ClamAV, and parse PDF/DOCX/XLSX/PPTX/CSV/image files using layout-aware Docling extraction and VLM chart captioning. |
-| **FR-02** | Multi-store indexing & lifecycle | The system **shall** deduplicate files by SHA-256, create contextual parent-child chunks, export tabular sheets to S3 Parquet, extract bi-temporal graph entities and triples into Neo4j with `source_doc_ids` provenance, execute write-then-retract updates, and perform reference-counted cascading deletes. |
-| **FR-03** | Adaptive hybrid retrieval | The system **shall** classify query complexity and route simple factoid lookups to a fast single-hop Vector + BM25 + rerank path, and cross-document or quantitative queries to a bounded multi-hop planner/verifier loop across Neo4j, DuckDB SQL and PPR-based graph retrieval. |
-| **FR-04** | Sandboxed agentic SQL & Python | The system **shall** validate LLM-generated DuckDB queries via a `sqlglot` read-only AST allowlist, mount only authorized Parquet tables via short-lived presigned URLs, disable all DuckDB external access before execution, and run optional Python analytics in a network-isolated sandbox. |
+| **FR-02** | Multi-store indexing & lifecycle | The system **shall** deduplicate files by SHA-256, create contextual parent-child chunks, export tabular sheets to S3 Parquet, extract bi-temporal graph entities and triples into PostgreSQL `entity_relations` and Neo4j with `source_version_ids` provenance, execute write-then-retract updates, and perform soft-delete 30-day grace retention (with restore-on-reupload) plus reference-counted / tombstone GDPR erasure. |
+| **FR-03** | Adaptive hybrid retrieval | The system **shall** classify query complexity (`single_hop`, `multi_hop`, `aggregation`, `global_thematic`, `clarify`, `out_of_domain`) and route simple lookups to a fast single-hop Vector + BM25 + rerank path, and cross-document, thematic, or quantitative queries to a bounded multi-hop planner/verifier loop across Neo4j, DuckDB SQL and PPR-based graph retrieval. |
+| **FR-04** | Sandboxed agentic SQL | The system **shall** validate LLM-generated DuckDB queries via a `sqlglot` read-only AST allowlist, materialize only authorized Parquet tables into memory-capped `TEMP TABLE`s via short-lived presigned URLs, and disable all DuckDB external access before execution ([ADR-0010](adr/0010-python-sandbox-and-duckdb-isolation.md)); optional Python analytics is deferred from v1 and never runs in-process. |
 | **FR-05** | Citation auditing & verification UX | The system **shall** produce structured per-sentence claims, verify entailment with a local NLI model, strip external URLs and Markdown image links, abstain with a named list of missing facts when evidence is insufficient, and return `bbox`, `anchor_quote`, `safe_sql` and subgraph payloads for click-to-verify UI. |
 | **FR-06** | Multi-turn memory & SSE streaming | The system **shall** persist thread state, resolve ambiguous pronouns from recent turns, compress context above 75% of budget without splitting a tool-call pair, and stream step-status events over SSE with resume support. |
 | **FR-07** | 4-layer caching & invalidation | The system **shall** implement content-addressed ingestion caching, deterministic tool micro-caching, KV-prefix-ordered prompts, and ACL-partitioned semantic response caching with numeric/entity collision guardrails — all invalidated in O(1) via a per-tenant monotonic `corpus_epoch`. |
@@ -166,8 +166,8 @@ methods are in §7 — a requirement without a passing criterion is not met.
 | ID | Quality attribute | Target threshold |
 | :--- | :--- | :--- |
 | **NFR-01** | Query latency | Semantic cache hit < 100 ms; first SSE status event < 400 ms; fast-path P95 < 2.0 s; multi-hop P95 < 8.0 s. |
-| **NFR-02** | Retrieval & grounding quality | CI merge gates: Ragas faithfulness ≥ 0.90, citation_precision ≥ 0.92, factual_correctness ≥ 0.80. Live canary `nli_pass_rate` ≥ 0.88, with automatic rollback on a drop > 3%. |
-| **NFR-03** | Security & isolation | Zero cross-tenant reads across all stores; DuckDB `statement_timeout = 5s` and `enable_external_access = false`; Python sandbox `--network=none`, `--cap-drop=ALL`. |
+| **NFR-02** | Retrieval & grounding quality | CI merge gates: Ragas faithfulness ≥ 0.90, citation_precision ≥ 0.92, factual_correctness ≥ 0.80, multi_hop_recall ≥ 0.85. Live canary `nli_pass_rate` ≥ 0.88, with automatic rollback on a drop > 3%. |
+| **NFR-03** | Security & isolation | Zero cross-tenant reads across all stores; DuckDB `statement_timeout = 5s`, memory cap (`DUCKDB_MEMORY_LIMIT_MB`), `temp_directory=''`, and `enable_external_access = false`; if Python microVM execution is enabled post-v1, `--network=none`, `--cap-drop=ALL`. |
 | **NFR-04** | Resilience & degradation | 99.9% API availability; automatic degradation ladder (Hybrid Graph+Vector+SQL → Vector+BM25 → BM25); per-tenant worker bulkheads preventing batch starvation. |
 | **NFR-05** | FinOps & budget controls | Hard agent ceilings (`max_iterations = 3`, `max_total_tokens = 32,000`, `max_tool_calls = 10`); per-tenant TPM/RPM limits; Matryoshka embeddings (512 → 1,024 dims). |
 | **NFR-06** | Compliance & erasure | Per-tenant KMS key enabling cryptographic erasure; ZDR headers on every external provider call; automated PII scrubbing on traces. |
@@ -267,7 +267,7 @@ currency render from the tenant locale, and every monetary figure carries its un
 | ID | Acceptance criterion |
 | :--- | :--- |
 | **AC-FR-01** | A 50-file mixed-format batch (PDF, DOCX, XLSX, PPTX, CSV, PNG) ingests end to end; a file with a spoofed extension is rejected at quarantine; a zip bomb exceeding the ratio cap is rejected without decompression. |
-| **AC-FR-02** | Re-uploading byte-identical content creates no duplicate; uploading v2 keeps v1 answerable until v2 is fully indexed; deleting v1 after v2 leaves a shared entity node in place. |
+| **AC-FR-02** | Re-uploading byte-identical content creates no duplicate; uploading v2 keeps v1 answerable until v2 is fully indexed; soft-deleting v1 hides it immediately while a byte-identical re-upload within 30 days restores access without re-parsing; GDPR erasure tombstones content while preserving audit lineage. |
 | **AC-FR-03** | The router sends a single-fact question to the fast path and a cross-document comparison to the multi-hop path; the multi-hop path never exceeds `max_iterations`; a forced Neo4j timeout yields `degradation_tier = vector_bm25`, not an error. |
 | **AC-FR-04** | A `DROP TABLE`, `ATTACH`, second statement or `COPY` in generated SQL is rejected before execution; an unauthorized `table_id` cannot be mounted; a 10 s query is terminated at 5 s. |
 | **AC-FR-05** | Every emitted sentence has at least one valid `evidence_id`; an answer containing `![](http…)` has that element stripped; a question about absent facts returns an abstention listing those facts; a PDF citation resolves to a bbox on the correct page. |

@@ -1,6 +1,6 @@
 # Glossary & Ubiquitous Language
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
 
 Every domain term used normatively by the suite, defined once. If a document needs a term
 that is not here, add it here first. See [README.md](README.md) for the index.
@@ -35,8 +35,11 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | :--- | :--- |
 | **Corpus epoch** | A per-tenant monotonic integer in Redis, incremented atomically on every mutation that invalidates cache. Any cache key containing the epoch is implicitly invalidated in O(1) on bump. |
 | **Write-then-retract** | The safe update order: fully index the new version, *then* remove the old version's references. Prevents a window where the document is unanswerable. |
-| **Reference-counted delete** | A graph node is deleted only when its `source_doc_ids` array becomes empty; several documents may share an entity. |
-| **Quarantine** | The pre-parse gate: magic-byte check, ZIP/XML decompression-ratio ceiling, ClamAV scan. Nothing untrusted reaches a parser. |
+| **Reference-counted delete** | A graph node is deleted only when its `source_version_ids` array becomes empty; several documents or versions may share an entity. |
+| **Soft-delete grace** | Standard document deletion removes user access, clears Neo4j projections, and bumps `corpus_epoch` immediately while retaining S3 objects and `artifact_cache` for 30 days so byte-identical re-uploads restore without re-parsing (mitigating delete-and-reupload DDoS). |
+| **Tombstone erasure** | Formal single-document GDPR erasure that purges S3, Neo4j, and `pii_vault_mappings` while scrubbing chunk/quote text to `[ERASED]` in place so 7-year citation audit lineage remains intact. |
+| **Quarantine (`quarantined`)** | The pre-parse gate (magic-byte check, ZIP/XML decompression-ratio ceiling, ClamAV scan). `quarantined` denotes a file **rejected** by security checks; `quarantine_passed` denotes clearance for parsing. |
+| **Entity relation** | A canonical bi-temporal subject–predicate–object triple stored in PostgreSQL and projected to Neo4j `:RELATES_TO`. |
 | **Artifact cache (Layer 1)** | Content-addressed storage of expensive parse artifacts, keyed `sha256(content + model_version)`. Lets a re-ingest skip Docling/VLM work. |
 | **Contextual Retrieval** | Prepending a short LLM-written situational prefix to each chunk so it is retrievable without its parent context. |
 | **Parent-child chunking** | Retrieve a small child chunk (256 tokens) for precision, expand to its parent passage (1,024 tokens) for context. Sizing owned by [TDD.md](TDD.md) §4.2. |
@@ -85,7 +88,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | :--- | :--- |
 | **SecurityContext** | A frozen, server-injected `(tenant_id, user_id, roles)` object. Never derived from a request body and never exposed to the LLM's tool schemas. |
 | **RLS** | Row-Level Security. PostgreSQL policies scoped to `current_setting('app.current_tenant_id')` so an injection bug in generated SQL still cannot cross tenants. |
-| **ACL / RBAC** | Access control list (per-resource allow/deny grants) / role-based access control. This system uses principals + explicit-deny ACLs; see [Database Design.md](Database%20Design.md) §4. |
+| **ACL / RBAC** | Access control list (per-resource allow/deny grants) / role-based access control. This system uses principals (`user`, `group`, `role`, `service`) + explicit-deny ACLs projected to Neo4j as `allowed_principals` / `denied_principals`; see [Database Design.md](Database%20Design.md) §4. |
 | **Explicit-deny** | A deny rule always wins over any allow. The resolution order is owned by [Database Design.md](Database%20Design.md). |
 | **Path-wide authorization** | A graph traversal is permitted only if *every* relationship on the path is readable by the user's roles. |
 | **Presigned URL** | A time-limited, signature-bearing object-store URL. Used for uploads (5 min) and Parquet mounts (60 s). |
@@ -93,7 +96,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Crypto-shredding** | Destroying the encryption key to render ciphertext unrecoverable — erasure without touching every backup. |
 | **ZDR** | Zero Data Retention. A provider setting/header asserting the prompt is not stored or trained on. |
 | **SSRF** | Server-Side Request Forgery. Mitigated by egress allowlisting and DuckDB `enable_external_access = false`. |
-| **PII vault** | Presidio masks PII locally and stores the encrypted span↔value mapping per tenant, so raw PII never leaves the trust boundary. |
+| **PII vault** | Presidio masks PII locally into deterministic per-tenant `HMAC-SHA256` tokens (`<TYPE-hash8>`) and stores the KMS-encrypted mapping per tenant in PostgreSQL, so raw PII never leaves the trust boundary. |
 
 ## 6. Operations
 

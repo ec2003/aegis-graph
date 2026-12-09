@@ -17,8 +17,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Nothing yet. The next change is expected to be the repository scaffolding described in
-  [docs/WBS.md](docs/WBS.md) §1.2.
+- **Architecture Decision Records `0008`–`0010`** closing gaps found in the v1.0 baseline review:
+  principal-based Neo4j ACL projection (`allowed_principals`/`denied_principals`) and keyed
+  `HMAC-SHA256` PII vault (`0008`), SQL/table citation FK locking plus two-tier 30-day
+  soft-delete grace and GDPR tombstoning (`0009`), and DuckDB bounded `TEMP TABLE` isolation with
+  v1 Python sandbox deferral (`0010`).
+- **Schema completions in `docs/Database Design.md`**: `tenant_settings`, `entity_relations`,
+  `entity_merge_candidates`, `pii_vault_mappings`, parent-child `document_chunks` columns,
+  global UUID `evidence_items` + `table_id` support in `claim_citations`, `eval_runs`
+  `factual_correctness_avg` / `total_cost_usd`, and RLS coverage across all tenant-scoped tables.
+- **API & operational contracts**: v2 upload on `POST /v1/documents/presign`, missing feedback,
+  re-index, session, ACL, entity-review, and DSAR endpoints in `docs/API Documentation.md`;
+  tenant-scoped Redis Stream (`300 s` TTL) for SSE `Last-Event-ID` resume; restored WBS `4.2.2`
+  and `4.2.3`.
+
+### Changed
+
+- Unified `routed_intent` / `mode` routing taxonomy, ingestion status `CHECK` constraints
+  (`quarantine_passed` vs security-rejected `quarantined`, `draft` on `documents`), `doc_type`
+  allowlist, `NEO4J_USER`/`NEO4J_PASSWORD` env contract, and `uv` workspace layout (`apps/api`,
+  `apps/worker`, `packages/core`).
+- Removed `422 CONFLICT_UNRESOLVED` (`?resolve=`) in favour of inline dated conflict surfacing;
+  added `422 TABLE_TOO_LARGE` for DuckDB memory-cap overflow.
+- Scoped `artifact_cache` by `tenant_id` with RLS, and aligned `SRS.md` NFR-02 gates with
+  `factual_correctness >= 0.80` and `multi_hop_recall >= 0.85`.
 
 ---
 

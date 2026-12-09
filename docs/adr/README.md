@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
 
 An ADR records **one binding decision, its context, and its consequences**. Decisions are never
 rewritten: to change one, add a new ADR that supersedes it and update the `Status` line here.
@@ -18,6 +18,9 @@ ADR-0007, which is what allows the rest of the suite to be internally consistent
 | [0005](0005-model-pinning-and-provider-policy.md) | Model pinning policy and provider abstraction | Accepted | — | AegisGraph.md open question 4 (partly) |
 | [0006](0006-deployment-baseline.md) | Deployment baseline: Compose (dev) + single-cluster Kubernetes (prod v1) | Accepted | — | AegisGraph.md open question 1 |
 | [0007](0007-compliance-baseline.md) | Compliance baseline: GDPR + SOC 2 at v1; HIPAA and air-gap as tenant profiles | Accepted | — | AegisGraph.md open question 4 (partly) |
+| [0008](0008-acl-projection-and-pii-vault.md) | Principal-based graph ACL projection and HMAC PII vault | Accepted | [0003](0003-schema-of-record.md) §3 (partial) | v1.0 review: explicit-deny graph projection + deterministic PII vault |
+| [0009](0009-citation-locking-and-erasure-lifecycle.md) | Citation locking and two-tier document deletion lifecycle | Accepted | — | v1.0 review: SQL/graph provenance + 30-day soft-delete grace vs GDPR erasure |
+| [0010](0010-python-sandbox-and-duckdb-isolation.md) | DuckDB TEMP TABLE materialization and v1 Python sandbox deferral | Accepted | — | v1.0 review: DuckDB memory-capped isolation + no in-process Python fallback |
 
 ## Template
 

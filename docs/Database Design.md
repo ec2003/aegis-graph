@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -16,10 +16,10 @@ This relational database schema targets **PostgreSQL 16+** and enforces the core
 
 | Domain | Tables | Primary Responsibility | Mapped WBS |
 | :---- | :---- | :---- | :---- |
-| **1. Document Registry & Versioning** | tenants, documents, document_versions, ingestion_jobs | Multi-tenant isolation, SHA-256 deduplication, version lineage, delta-sync tracking | 2.1.3, 2.3.1 |
+| **1. Document Registry & Versioning** | tenants, tenant_settings, documents, document_versions, ingestion_jobs | Multi-tenant isolation, per-tenant profiles, SHA-256 deduplication, version lineage, delta-sync tracking | 1.2.4, 2.1.3, 2.3.1 |
 | **2. Structural Chunks & Tables** | document_sections, document_chunks, extracted_tables | Parent-child hierarchy, bounding-box coordinates for UI highlighting, structured tables | 2.1.2, 2.2.1, 2.3.1 |
-| **3. Cross-Document Graph** | entities, entity_mentions, document_links | Canonical entities, shared-entity pivoting, explicit citation/amendment/conflict edges | 2.2.2, 2.3.3 |
-| **4. Access Control (RBAC/ACL)** | principals, principal_memberships, resource_acls | User/group resolution, document- and section-level Allow/Deny security filtering | 2.2.3, 4.2.2 |
+| **3. Cross-Document Graph** | entities, entity_mentions, entity_relations, entity_merge_candidates, document_links | Canonical entities, bi-temporal triples, HITL ER queue, explicit citation/amendment/conflict edges | 2.2.2, 2.3.3 |
+| **4. Access Control & Privacy** | principals, principal_memberships, resource_acls, pii_vault_mappings | User/group resolution, Allow/Deny security filtering, per-tenant HMAC PII vault | 2.2.3, 2.2.5, 4.2.2 |
 | **5. Agent Execution & Citations** | qa_sessions, qa_turns, agent_trace_steps, answer_claims, claim_citations | Stateful multi-hop logs, retry audits, claim-level verification, FK-locked citations | 3.2.3, 4.1.2, 5.2.1 |
 | **6. Evals & HITL Flywheel** | user_feedback, golden_eval_cases, eval_runs, eval_case_results | User hallucination reports, golden test benchmarks, CI/CD regression gates | 5.1.1–5.1.3, 6.2.2 |
 
@@ -45,19 +45,32 @@ CREATE TABLE tenants (
     tenant_id       UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
     slug            TEXT NOT NULL UNIQUE,  
     name            TEXT NOT NULL,  
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()  
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE documents (  
+CREATE TABLE tenant_settings (
+    tenant_id         UUID PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    kms_key_id        TEXT NOT NULL,
+    hipaa_profile     BOOLEAN NOT NULL DEFAULT FALSE,
+    pii_vault_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    leiden_enabled    BOOLEAN NOT NULL DEFAULT FALSE,
+    retention_days    INTEGER NOT NULL DEFAULT 2555 CHECK (retention_days > 0),
+    tpm_limit         INTEGER NOT NULL DEFAULT 100000 CHECK (tpm_limit > 0),
+    rpm_limit         INTEGER NOT NULL DEFAULT 600 CHECK (rpm_limit > 0),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE documents (
     document_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
     tenant_id           UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
     external_source_uri TEXT NOT NULL,  
     source_system       TEXT NOT NULL, -- 'sharepoint', 's3', 'confluence', 'upload'  
     title               TEXT NOT NULL,  
-    doc_type            TEXT NOT NULL, -- 'pdf', 'docx', 'xlsx', 'html', 'md'  
-    current_version_id  UUID,          -- FK added below (deferrable)  
-    status              TEXT NOT NULL DEFAULT 'active'  
-                        CHECK (status IN ('active', 'archived', 'deleted')),  
+    doc_type            TEXT NOT NULL
+                        CHECK (doc_type IN ('pdf', 'docx', 'xlsx', 'pptx', 'csv', 'png', 'jpeg')),
+    current_version_id  UUID,          -- FK added below (deferrable)
+    status              TEXT NOT NULL DEFAULT 'draft'
+                        CHECK (status IN ('draft', 'active', 'archived', 'deleted')),
     metadata_jsonb      JSONB NOT NULL DEFAULT '{}'::jsonb,  
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),  
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),  
@@ -76,8 +89,11 @@ CREATE TABLE document_versions (
     author                   TEXT,  
     effective_date           DATE,       -- critical for resolving temporal conflicts  
     page_count               INTEGER CHECK (page_count >= 0),  
-    ingestion_status         TEXT NOT NULL DEFAULT 'pending'  
-                             CHECK (ingestion_status IN ('pending', 'parsing', 'indexed', 'failed', 'superseded')),  
+    ingestion_status         TEXT NOT NULL DEFAULT 'pending'
+                             CHECK (ingestion_status IN (
+                                 'pending', 'quarantine_passed', 'quarantined',
+                                 'parsing', 'embedding', 'indexed', 'failed', 'superseded'
+                             )),
     superseded_by_version_id UUID REFERENCES document_versions(version_id),  
     ingested_at              TIMESTAMPTZ,  
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),  
@@ -94,8 +110,8 @@ CREATE TABLE ingestion_jobs (
     job_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
     tenant_id       UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
     version_id      UUID NOT NULL REFERENCES document_versions(version_id) ON DELETE CASCADE,  
-    stage           TEXT NOT NULL  
-                    CHECK (stage IN ('parse', 'chunk', 'extract_entities', 'embed_sync', 'complete')),  
+    stage           TEXT NOT NULL
+                    CHECK (stage IN ('quarantine', 'parse', 'chunk', 'extract_entities', 'embed_sync', 'complete')),
     status          TEXT NOT NULL  
                     CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),  
     parser_version  TEXT NOT NULL,  
@@ -130,8 +146,11 @@ CREATE TABLE document_chunks (
     chunk_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
     tenant_id         UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
     version_id        UUID NOT NULL REFERENCES document_versions(version_id) ON DELETE CASCADE,  
-    section_id        UUID NOT NULL REFERENCES document_sections(section_id) ON DELETE CASCADE,  
-    chunk_index       INTEGER NOT NULL CHECK (chunk_index >= 0),  
+    section_id        UUID NOT NULL REFERENCES document_sections(section_id) ON DELETE CASCADE,
+    parent_chunk_id   UUID REFERENCES document_chunks(chunk_id) ON DELETE CASCADE,
+    chunk_tier        TEXT NOT NULL DEFAULT 'child'
+                      CHECK (chunk_tier IN ('parent', 'child')),
+    chunk_index       INTEGER NOT NULL CHECK (chunk_index >= 0),
     chunk_type        TEXT NOT NULL DEFAULT 'paragraph'  
                       CHECK (chunk_type IN ('paragraph', 'list', 'table_summary', 'footnote', 'header')),  
     content_text      TEXT NOT NULL,  
@@ -193,10 +212,43 @@ CREATE TABLE entity_mentions (
     surface_form      TEXT NOT NULL,  
     char_start        INTEGER,
     char_end          INTEGER,  
-    confidence_score  REAL NOT NULL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0)  
+    confidence_score  REAL NOT NULL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0)
 );
 
-CREATE TABLE document_links (  
+-- Canonical bi-temporal triples projected to Neo4j :RELATES_TO (ADR-0001)
+CREATE TABLE entity_relations (
+    relation_id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id          UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    subject_entity_id  UUID NOT NULL REFERENCES entities(entity_id) ON DELETE CASCADE,
+    predicate          TEXT NOT NULL,
+    object_entity_id   UUID NOT NULL REFERENCES entities(entity_id) ON DELETE CASCADE,
+    source_version_ids UUID[] NOT NULL DEFAULT '{}',
+    source_chunk_ids   UUID[] NOT NULL DEFAULT '{}',
+    valid_from         TIMESTAMPTZ,
+    valid_to           TIMESTAMPTZ,
+    recorded_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    confidence_score   REAL NOT NULL CHECK (confidence_score >= 0.0 AND confidence_score <= 1.0),
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, subject_entity_id, predicate, object_entity_id, valid_from)
+);
+
+-- HITL entity-resolution queue for borderline similarity matches (0.80 - 0.90)
+CREATE TABLE entity_merge_candidates (
+    candidate_id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id                UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    source_entity_id         UUID NOT NULL REFERENCES entities(entity_id) ON DELETE CASCADE,
+    target_entity_id         UUID NOT NULL REFERENCES entities(entity_id) ON DELETE CASCADE,
+    similarity_score         REAL NOT NULL CHECK (similarity_score >= 0.0 AND similarity_score <= 1.0),
+    status                   TEXT NOT NULL DEFAULT 'pending'
+                             CHECK (status IN ('pending', 'approved', 'rejected')),
+    reviewed_by_principal_id UUID REFERENCES principals(principal_id),
+    reviewed_at              TIMESTAMPTZ,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (source_entity_id <> target_entity_id),
+    UNIQUE (tenant_id, source_entity_id, target_entity_id)
+);
+
+CREATE TABLE document_links (
     link_id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
     tenant_id           UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
     source_version_id   UUID NOT NULL REFERENCES document_versions(version_id) ON DELETE CASCADE,  
@@ -267,8 +319,11 @@ CREATE TABLE qa_turns (
     session_id             UUID NOT NULL REFERENCES qa_sessions(session_id) ON DELETE CASCADE,  
     turn_index             INTEGER NOT NULL CHECK (turn_index >= 1),  
     user_query             TEXT NOT NULL,  
-    routed_intent          TEXT NOT NULL  
-                           CHECK (routed_intent IN ('single_hop', 'multi_hop', 'aggregation', 'clarify', 'out_of_domain')),  
+    routed_intent          TEXT NOT NULL
+                           CHECK (routed_intent IN (
+                               'single_hop', 'multi_hop', 'aggregation',
+                               'global_thematic', 'clarify', 'out_of_domain'
+                           )),
     final_answer           TEXT NOT NULL,  
     abstention_flag        BOOLEAN NOT NULL DEFAULT FALSE,  
     conflict_detected_flag BOOLEAN NOT NULL DEFAULT FALSE,  
@@ -318,20 +373,21 @@ CREATE TABLE answer_claims (
     UNIQUE (turn_id, claim_index)  
 );
 
--- Strict FK lock: prevents citing any chunk_id that does not exist in document_chunks  
-CREATE TABLE claim_citations (  
-    citation_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),  
-    tenant_id       UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
-    claim_id        UUID NOT NULL REFERENCES answer_claims(claim_id) ON DELETE CASCADE,  
-    chunk_id        UUID NOT NULL REFERENCES document_chunks(chunk_id) ON DELETE RESTRICT,  
-    version_id      UUID NOT NULL REFERENCES document_versions(version_id) ON DELETE RESTRICT,  
-    citation_label  TEXT NOT NULL, -- e.g., '[1]', '[2]' rendered in UI  
-    quoted_span     TEXT NOT NULL,  
-    char_start      INTEGER NOT NULL,
-    char_end        INTEGER,  
-    -- NOT NULL char_start is required: PostgreSQL treats NULLs as distinct in a UNIQUE
-    -- index, so a nullable column silently allows duplicate citations with no span.
-    UNIQUE (claim_id, chunk_id, char_start)
+-- Strict FK lock: prevents citing any chunk_id or table_id that does not exist (ADR-0009)
+CREATE TABLE claim_citations (
+    citation_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    claim_id        UUID NOT NULL REFERENCES answer_claims(claim_id) ON DELETE CASCADE,
+    evidence_id     UUID,
+    chunk_id        UUID REFERENCES document_chunks(chunk_id) ON DELETE RESTRICT,
+    table_id        UUID REFERENCES extracted_tables(table_id) ON DELETE RESTRICT,
+    version_id      UUID NOT NULL REFERENCES document_versions(version_id) ON DELETE RESTRICT,
+    citation_label  TEXT NOT NULL, -- e.g., '[E1]', '[E2]' rendered in UI
+    quoted_span     TEXT NOT NULL,
+    char_start      INTEGER,
+    char_end        INTEGER,
+    CHECK ((chunk_id IS NOT NULL)::int + (table_id IS NOT NULL)::int >= 1),
+    CHECK (chunk_id IS NULL OR char_start IS NOT NULL)
 );
 
 ```
@@ -362,10 +418,14 @@ CREATE TABLE golden_eval_cases (
     category              TEXT NOT NULL  
                           CHECK (category IN ('single_hop', 'multi_hop', 'aggregation', 'conflict', 'unanswerable')),  
     query_text            TEXT NOT NULL,  
-    expected_chunk_ids    UUID[] NOT NULL DEFAULT '{}',  
-    expected_answer_rubric TEXT NOT NULL,  
-    should_abstain        BOOLEAN NOT NULL DEFAULT FALSE,  
-    is_active             BOOLEAN NOT NULL DEFAULT TRUE,  
+    expected_chunk_ids    UUID[] NOT NULL DEFAULT '{}',
+    expected_document_ids UUID[] NOT NULL DEFAULT '{}',
+    expected_answer_rubric TEXT NOT NULL,
+    required_facts_jsonb  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    forbidden_phrases_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
+    should_abstain        BOOLEAN NOT NULL DEFAULT FALSE,
+    source                TEXT NOT NULL DEFAULT 'manual',
+    is_active             BOOLEAN NOT NULL DEFAULT TRUE,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now()  
 );
 
@@ -374,12 +434,14 @@ CREATE TABLE eval_runs (
     tenant_id              UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,  
     git_commit_sha         TEXT NOT NULL,  
     pipeline_config_jsonb  JSONB NOT NULL, -- model IDs, prompt hash, chunking/reranker params  
-    faithfulness_avg       REAL NOT NULL,  
-    citation_precision_avg REAL NOT NULL,  
-    multi_hop_recall_avg   REAL NOT NULL,  
-    abstention_accuracy    REAL NOT NULL,  
-    p95_latency_ms         INTEGER NOT NULL,  
-    gate_passed            BOOLEAN NOT NULL,  
+    faithfulness_avg       REAL NOT NULL,
+    citation_precision_avg REAL NOT NULL,
+    factual_correctness_avg REAL NOT NULL,
+    multi_hop_recall_avg   REAL NOT NULL,
+    abstention_accuracy    REAL NOT NULL,
+    p95_latency_ms         INTEGER NOT NULL,
+    total_cost_usd         NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    gate_passed            BOOLEAN NOT NULL,
     executed_at            TIMESTAMPTZ NOT NULL DEFAULT now()  
 );
 
@@ -420,7 +482,12 @@ CREATE TABLE batches (
 CREATE TABLE batch_items (
     batch_id         UUID NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
     document_id      UUID NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
-    ingestion_status TEXT NOT NULL DEFAULT 'pending',
+    version_id       UUID REFERENCES document_versions(version_id) ON DELETE CASCADE,
+    ingestion_status TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (ingestion_status IN (
+                         'pending', 'quarantine_passed', 'quarantined',
+                         'parsing', 'embedding', 'indexed', 'failed', 'superseded'
+                     )),
     error_code       TEXT,
     error_detail     TEXT,
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -476,35 +543,55 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_audit_no_update BEFORE UPDATE OR DELETE ON security_audit_logs
     FOR EACH ROW EXECUTE FUNCTION reject_audit_mutation();
 
--- Layer 1 content-addressed artifact cache; lets a re-ingest skip Docling / VLM work.
+-- Layer 1 content-addressed artifact cache (tenant-scoped; never shared across tenants).
 CREATE TABLE artifact_cache (
+    tenant_id     UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
     content_hash  CHAR(64) NOT NULL,
     model_version TEXT NOT NULL,
     artifact_type TEXT NOT NULL
                   CHECK (artifact_type IN ('DOCLING_BLOCK','VLM_CAPTION','EMBEDDING','ENTITIES')),
     payload_json  JSONB NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (content_hash, model_version, artifact_type)
+    PRIMARY KEY (tenant_id, content_hash, model_version, artifact_type)
 );
 
--- The payload behind GET /v1/evidence/{evidence_id}.
-CREATE TABLE evidence_items (
-    evidence_id    TEXT NOT NULL,
-    turn_id        UUID NOT NULL REFERENCES qa_turns(turn_id) ON DELETE CASCADE,
-    tenant_id      UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-    evidence_type  TEXT NOT NULL
-                   CHECK (evidence_type IN ('pdf_passage','image_region','sql','graph_path')),
-    document_id    UUID REFERENCES documents(document_id) ON DELETE CASCADE,
-    version_id     UUID REFERENCES document_versions(version_id) ON DELETE CASCADE,
-    chunk_id       UUID REFERENCES document_chunks(chunk_id) ON DELETE SET NULL,
-    page_number    INTEGER,
-    bbox_jsonb     JSONB NOT NULL DEFAULT '[]'::jsonb,
-    anchor_quote   TEXT,
-    safe_sql       TEXT,
-    rows_jsonb     JSONB,
-    subgraph_jsonb JSONB,
-    PRIMARY KEY (turn_id, evidence_id)
+-- Deterministic HMAC-SHA256 PII vault mapping (ADR-0008). Encrypted per tenant.
+CREATE TABLE pii_vault_mappings (
+    tenant_id       UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    token           TEXT NOT NULL,
+    entity_type     TEXT NOT NULL,
+    encrypted_value BYTEA NOT NULL,
+    kms_key_id      TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, token)
 );
+
+-- The payload behind GET /v1/evidence/{evidence_id} (ADR-0009).
+CREATE TABLE evidence_items (
+    evidence_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    turn_id             UUID NOT NULL REFERENCES qa_turns(turn_id) ON DELETE CASCADE,
+    tenant_id           UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    display_label       TEXT NOT NULL, -- turn-local label e.g. 'E1', 'E2'
+    evidence_type       TEXT NOT NULL
+                        CHECK (evidence_type IN ('pdf_passage','image_region','sql','graph_path')),
+    document_id         UUID REFERENCES documents(document_id) ON DELETE CASCADE,
+    version_id          UUID REFERENCES document_versions(version_id) ON DELETE CASCADE,
+    chunk_id            UUID REFERENCES document_chunks(chunk_id) ON DELETE SET NULL,
+    table_id            UUID REFERENCES extracted_tables(table_id) ON DELETE SET NULL,
+    entity_relation_ids UUID[] NOT NULL DEFAULT '{}',
+    page_number         INTEGER,
+    bbox_jsonb          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    anchor_quote        TEXT,
+    safe_sql            TEXT,
+    rows_jsonb          JSONB,
+    subgraph_jsonb      JSONB,
+    UNIQUE (turn_id, display_label)
+);
+
+ALTER TABLE claim_citations
+    ADD CONSTRAINT fk_claim_citations_evidence
+    FOREIGN KEY (evidence_id) REFERENCES evidence_items(evidence_id)
+    ON DELETE SET NULL;
 ```
 
 **Provenance note.** `claim_citations` (section 5) references `chunk_id` + `version_id` directly, so
@@ -524,12 +611,12 @@ DO $$
 DECLARE t TEXT;
 BEGIN
     FOREACH t IN ARRAY ARRAY[
-        'documents','document_versions','ingestion_jobs','batches','batch_items',
+        'tenant_settings','documents','document_versions','ingestion_jobs','batches','batch_items',
         'document_sections','document_chunks','extracted_tables',
-        'entities','entity_mentions','document_links',
-        'principals','resource_acls',
-        'qa_sessions','qa_turns','agent_trace_steps','answer_claims','evidence_items',
-        'user_feedback','golden_eval_cases','eval_runs','security_audit_logs'
+        'entities','entity_mentions','entity_relations','entity_merge_candidates','document_links',
+        'principals','principal_memberships','resource_acls','pii_vault_mappings',
+        'qa_sessions','qa_turns','agent_trace_steps','answer_claims','claim_citations','evidence_items',
+        'user_feedback','golden_eval_cases','eval_runs','artifact_cache','security_audit_logs'
     ]
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
@@ -544,6 +631,8 @@ END $$;
 The application role **must not** be able to bypass these: no `BYPASSRLS`, no `SUPERUSER`, and it
 must not own the tables. A test asserts this by attempting a cross-tenant read as the app role.
 
+> **LangGraph checkpoint isolation:** `AsyncPostgresSaver` tables (`checkpoints`, `checkpoint_writes`, `checkpoint_blobs`) must include `tenant_id` with the same `tenant_isolation` RLS policy, store evidence IDs rather than raw C2 passage text where practical, and be purged on tenant or single-document GDPR erasure ([DATA-PRIVACY.md](DATA-PRIVACY.md) §4).
+
 ### **9. Status vocabulary**
 
 One vocabulary per state machine. The API reports these names verbatim
@@ -552,7 +641,7 @@ One vocabulary per state machine. The API reports these names verbatim
 | Entity | Column | Values |
 | :--- | :--- | :--- |
 | `documents` | `status` | `draft` (presigned, not yet uploaded), `active`, `archived`, `deleted` |
-| `document_versions` | `ingestion_status` | `pending`, `quarantined`, `parsing`, `embedding`, `indexed`, `failed`, `superseded` |
+| `document_versions` | `ingestion_status` | `pending`, `quarantine_passed`, `quarantined` (security rejected), `parsing`, `embedding`, `indexed`, `failed`, `superseded` |
 | `ingestion_jobs` | `status` | `queued`, `running`, `succeeded`, `failed` |
 | `batches` | `status` | `queued`, `running`, `partial`, `succeeded`, `failed` |
 | `document_chunks` | `sync_status` | `pending`, `synced`, `stale`, `deleted` |
@@ -569,6 +658,8 @@ the API and the schema disagreed about what `GET /batches/{id}` should return.
 -- 1. Active chunk retrieval & hybrid lexical search
 CREATE INDEX idx_chunks_active_version ON document_chunks (tenant_id, version_id, chunk_index)
     WHERE is_active = TRUE;
+CREATE INDEX idx_chunks_parent ON document_chunks (parent_chunk_id)
+    WHERE parent_chunk_id IS NOT NULL;
 CREATE INDEX idx_chunks_tsv_gin ON document_chunks USING GIN (search_tsv)
     WHERE is_active = TRUE;
 
@@ -576,9 +667,13 @@ CREATE INDEX idx_chunks_tsv_gin ON document_chunks USING GIN (search_tsv)
 CREATE INDEX idx_sections_path_gist ON document_sections USING GIST (section_path);
 CREATE INDEX idx_sections_version_parent ON document_sections (version_id, parent_section_id);
 
--- 3. Multi-hop cross-document traversal
+-- 3. Multi-hop cross-document traversal & ER queue
 CREATE INDEX idx_entity_mentions_entity ON entity_mentions (tenant_id, entity_id, version_id);
 CREATE INDEX idx_entities_name_trgm ON entities USING GIN (canonical_name gin_trgm_ops);
+CREATE INDEX idx_entity_relations_sub ON entity_relations (tenant_id, subject_entity_id, predicate);
+CREATE INDEX idx_entity_relations_obj ON entity_relations (tenant_id, object_entity_id, predicate);
+CREATE INDEX idx_entity_merge_pending ON entity_merge_candidates (tenant_id, status, created_at)
+    WHERE status = 'pending';
 CREATE INDEX idx_doc_links_source ON document_links (source_version_id, link_type);
 CREATE INDEX idx_doc_links_target ON document_links (target_document_id, link_type);
 
@@ -588,7 +683,11 @@ CREATE INDEX idx_acls_doc_lookup ON resource_acls (tenant_id, principal_id, docu
 CREATE INDEX idx_acls_sec_lookup ON resource_acls (tenant_id, principal_id, section_id, effect)
     WHERE section_id IS NOT NULL;
 
--- 5. Traceability & HITL triage
+-- 5. Traceability, citation uniqueness & HITL triage
+CREATE UNIQUE INDEX idx_claim_citations_chunk_unique ON claim_citations (claim_id, chunk_id, char_start)
+    WHERE chunk_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_claim_citations_table_unique ON claim_citations (claim_id, table_id)
+    WHERE table_id IS NOT NULL;
 CREATE INDEX idx_trace_turn_step ON agent_trace_steps (turn_id, step_ordinal);
 CREATE INDEX idx_trace_retrieved_chunks_gin ON agent_trace_steps USING GIN (retrieved_chunk_ids);
 CREATE INDEX idx_feedback_triage ON user_feedback (tenant_id, triage_status, created_at DESC);
@@ -604,4 +703,4 @@ CREATE INDEX idx_audit_tenant_time ON security_audit_logs (tenant_id, occurred_a
 * **Explicit-Deny ACL Resolution:** Every retrieval tool resolves the user's effective principal_id set (direct user ID + recursive principal_memberships groups) and filters allowed document_id / section_id pairs where at least one active allow exists and **zero** active deny rules match. Pass the allowed IDs as a metadata filter into the Vector Store *before* similarity search runs.  
 * **Row-Level Security (RLS):** Enable PostgreSQL RLS (ENABLE ROW LEVEL SECURITY) on all tenant-scoped tables keyed to current_setting('app.current_tenant_id')::uuid so a buggy SQL tool parameter cannot cross tenant boundaries.  
 * **Time-Based Partitioning:** Partition qa_turns and agent_trace_steps monthly by created_at once trace volume exceeds roughly 10 million rows, keeping recent traces hot in RAM while archiving older partitions to object storage.  
-* **Soft-Delete & Vector Sync Outbox:** Never hard-delete a document_version referenced by claim_citations (ON DELETE RESTRICT enforces this). Instead, set document_chunks.is_active = FALSE and sync_status = 'stale' so an asynchronous worker removes the vectors while historical audit logs stay intact.
+* **Soft-Delete Grace Window & GDPR Tombstoning:** Never hard-delete a `document_version` referenced by `claim_citations` (`ON DELETE RESTRICT` enforces this). Standard `DELETE` ([ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md)) sets `documents.status = 'deleted'`, `deleted_at = now()`, `document_chunks.is_active = FALSE`, and `sync_status = 'stale'` so the outbox removes Neo4j nodes immediately while retaining S3 objects and `artifact_cache` for a 30-day anti-DDoS grace window (allowing re-activation on identical `content_sha256` re-upload under re-verified caller ACLs). On grace expiry or formal single-document GDPR erasure, purge S3/Neo4j/`pii_vault_mappings` and tombstone `document_chunks.content_text = '[ERASED]'`, `bbox_jsonb = '[]'`, and `claim_citations.quoted_span = '[ERASED]'`.

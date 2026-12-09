@@ -101,7 +101,7 @@ The four tiers are specified in [`docs/TDD.md`](docs/TDD.md) §4.4 and operation
 | 3 — stratified Ragas smoke (20 questions, pinned judge) | prompts, agent, retrievers, parsers | ~4 min |
 | 4 — full golden set, red-team corpus, load test | nightly | unbounded |
 
-A change that lowers `faithfulness`, `citation_precision` or `multi_hop_recall` below the
+A change that lowers `faithfulness`, `citation_precision`, `factual_correctness` or `multi_hop_recall` below the
 [`SRS.md`](docs/SRS.md) NFR-02 thresholds cannot merge.
 
 ---

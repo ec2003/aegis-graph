@@ -1,6 +1,6 @@
 # Operations Runbook
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** SRE · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** SRE · **Last reviewed:** 2026-12-09
 
 Runbooks for operating AegisGraph in production. Each procedure is written to be executed by an
 on-call engineer who did not build the system. If a step cannot be executed exactly as written,
@@ -110,7 +110,7 @@ invariant I-2 in [SECURITY.md](../SECURITY.md) is broken.
 
 | Symptom | Likely cause | Action |
 | :--- | :--- | :--- |
-| Answers cite documents a user should not see | ACL projection in Neo4j is stale | Take the API out of service (there is no safe "insecure mode"), rebuild the ACL projection from `resource_acls`, then investigate the relay. Consult the audit log: who saw what, and when? |
+| Answers cite documents a user should not see | ACL projection in Neo4j is stale (`allowed_principals` / `denied_principals`) | Take the API out of service (there is no safe "insecure mode"), rebuild the principal projection from `resource_acls` + `principal_memberships`, then investigate the relay. Consult the audit log: who saw what, and when? |
 | `degradation_tier` stuck at `bm25` | Neo4j circuit breaker open | Check Neo4j health and heap/pagecache. The ladder is working as intended, so fix the graph — do not disable the ladder. |
 | Outbox lag grows monotonically | Relay crashing on one poison event | Inspect the oldest unprocessed row; move it to the dead-letter table with a reason; never skip silently. |
 | Ingest batch stuck in `parsing` | Docling OOM on one large file | Reproduce inside the quarantine boundary first — a parser OOM is one bad file, not a memory leak; bounded by `QUARANTINE_MAX_UPLOAD_BYTES`. |
@@ -142,7 +142,7 @@ Rules:
 
 | Cadence | Task | Owner |
 | :--- | :--- | :--- |
-| Daily | Reconciler report reviewed (orphaned nodes must be 0) | SRE |
+| Daily | Reconciler report reviewed (orphaned nodes must be 0) & 30-day soft-delete grace expiry job verified | SRE |
 | Daily | Queue depth and outbox lag trend | SRE |
 | Weekly | Cost per tenant vs quota; top-10 expensive queries | FinOps |
 | Weekly | HITL entity-merge and feedback queues triaged | Tenant admin |
