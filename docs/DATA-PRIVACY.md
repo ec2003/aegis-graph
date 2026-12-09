@@ -1,6 +1,6 @@
 # Data Privacy & Retention
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Security · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Security · **Last reviewed:** 2026-12-09
 
 Operationalises NFR-06 in [SRS.md](SRS.md) under the compliance baseline fixed by
 [ADR-0007](adr/0007-compliance-baseline.md): **GDPR as a processor, SOC 2 Type II readiness**;
@@ -39,12 +39,14 @@ message, a test fixture or a Git commit. Langfuse traces pass through a redactor
 | Parquet exports | Life of the version | Deleted with the version | Tenant instruction |
 | Graph nodes/edges | While referenced by an active version | Reference-counted delete | Derived from C2 |
 | Chunks, sections, tables | Life of the version | `ON DELETE CASCADE` from `document_versions` | Derived |
-| `qa_turns`, `answer_claims`, `claim_citations` | **7 years** (configurable per tenant) | Monthly partitions; cold storage after 90 days | Audit / dispute defence |
+| `qa_turns`, `answer_claims`, `claim_citations` | **7 years** (configurable per tenant in `tenant_settings`) | Monthly partitions; cold storage after 90 days | Audit / dispute defence |
 | `agent_trace_steps`, `evidence_items` | 90 days hot, then partition archive | Partition drop | Debugging only |
+| LangGraph checkpoints | 30 days (or on session/doc erasure) | `tenant_id` RLS + purge job | Multi-turn resume only |
 | `security_audit_logs` | **7 years, append-only** | No `UPDATE`/`DELETE` grant; WORM bucket export | SOC 2 / audit |
 | `eval_runs`, `eval_case_results` | 2 years | Standard | Reproducibility |
 | Langfuse traces | 30 days, redacted | Provider TTL | Troubleshooting |
-| PII vault mapping | Life of the document + retention window | Encrypted; deleted on erasure | Re-identification for display only |
+| `pii_vault_mappings` | Life of the document + retention window | KMS-encrypted per tenant (`HMAC-SHA256` tokens); deleted on erasure | Re-identification for display only |
+| `artifact_cache` | Life of the version + 30-day soft-delete grace | Tenant-scoped + RLS; purged on GDPR erasure or grace expiry | Anti-DDoS re-upload cache |
 | Redis caches | TTL-bound (12–24 h) | Native TTL + `corpus_epoch` | Disposable |
 
 Two retention clocks exist on purpose: **content** follows the tenant's instruction, while
@@ -57,21 +59,17 @@ legal-obligation basis, and this must be stated in the DPA.
 
 Because every tenant has its own KMS key ([ADR-0007](adr/0007-compliance-baseline.md)), erasure
 does not require rewriting backups. **Order matters** — destroy the key last, or you lose the
-ability to prove what was erased.
+ability to prove what was erased. See [ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md)
+for the distinction between normal soft-delete (30-day anti-DDoS grace) and formal GDPR erasure.
 
 1. **Confirm scope** in writing: tenant-wide, or a specific `document_id` set.
 2. **Snapshot the evidence**: export the matching `security_audit_logs` rows and the document
    manifest. This export is the proof of the action.
-3. **Delete content in dependency order**: `claim_citations` → `answer_claims` → `evidence_items`
-   → `document_chunks` / `document_sections` / `extracted_tables` → `document_versions` →
-   `documents`. `ON DELETE RESTRICT` will stop you if a claim still references a chunk; that is
-   the FK working, not a bug — resolve it by deleting the claim first.
-4. **Remove derived artefacts**: S3 objects and Parquet under the tenant prefix; Neo4j nodes whose
-   `source_doc_ids` becomes empty; the PII vault mapping.
-5. **Bump `corpus_epoch`** so every cached answer referencing the content is invalidated.
-6. **Destroy the KMS key** (tenant-wide erasure only). This renders every backup copy
-   unrecoverable, which is the actual compliance guarantee.
-7. **Record completion** in the audit log with a ticket id, and confirm the deletion to the tenant.
+3. **Erase content while respecting `ON DELETE RESTRICT`:**
+   - **Single-document erasure:** purge S3 objects/Parquet, Neo4j nodes/edges (where `source_version_ids` becomes empty), `artifact_cache` entries, `pii_vault_mappings`, and session LangGraph checkpoints; **tombstone** `document_chunks` (`content_text = '[ERASED]'`, `bbox_jsonb = '[]'`, `search_tsv` cleared, `is_active = FALSE`), `document_sections`, and scrub `claim_citations.quoted_span` / `evidence_items.anchor_quote` in place so the 7-year `ON DELETE RESTRICT` audit chain stays intact without retaining C2 text.
+   - **Tenant-wide erasure:** delete in dependency order (`claim_citations` → `answer_claims` → `evidence_items` → `document_chunks` / `document_sections` / `extracted_tables` → `document_versions` → `documents`), purge S3/Neo4j/checkpoints/`pii_vault_mappings`/`artifact_cache`, and then **destroy the tenant KMS key** so every backup copy becomes unrecoverable.
+4. **Bump `corpus_epoch`** so every cached answer referencing the content is invalidated.
+5. **Record completion** in the audit log with a ticket id, and confirm the deletion to the tenant.
 
 **Verification:** a post-erasure test asserts that a query containing a distinctive erased phrase
 returns an abstention, not a citation.

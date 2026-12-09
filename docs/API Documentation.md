@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-API-005 (5 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-API-005 (5 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -36,18 +36,27 @@ is a tracked gap ([README.md](README.md) §6).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/v1/documents/presign` | Tenant-scoped 5-minute presigned S3 PUT URL |
+| `POST` | `/v1/documents/presign` | Tenant-scoped 5-minute presigned S3 PUT URL (new doc or v2 revision) |
 | `GET` | `/v1/documents` | List documents (paginated), filterable by status and batch |
-| `DELETE` | `/v1/documents/{document_id}` | Reference-counted cascading delete plus `corpus_epoch` bump |
+| `POST` | `/v1/documents/{document_id}/reindex` | Re-enqueue indexing for an active document |
+| `DELETE` | `/v1/documents/{document_id}` | Soft-delete (immediate access removal + 30-day restore grace; [ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md)) |
 | `POST` | `/v1/batches` | Register uploaded objects and enqueue an ingestion batch |
 | `GET` | `/v1/batches` | List batches (paginated) |
 | `GET` | `/v1/batches/{batch_id}` | Poll batch progress and per-file status |
 | `POST` | `/v1/chat/sessions` | Create a session (a thread) |
 | `GET` | `/v1/chat/sessions` | List the caller's sessions |
+| `GET` | `/v1/chat/sessions/{session_id}` | Fetch session metadata and turn history |
+| `DELETE` | `/v1/chat/sessions/{session_id}` | Delete a session and purge its LangGraph checkpoints |
 | `POST` | `/v1/chat/sessions/{session_id}/query` | Execute hybrid Q&A over SSE |
-| `GET` | `/v1/evidence/{evidence_id}` | Fetch the verified payload for one citation |
+| `GET` | `/v1/evidence/{evidence_id}` | Fetch the verified payload for one citation (global UUID) |
+| `POST` | `/v1/feedback` | Submit granular user feedback on a turn or claim |
+| `GET` | `/v1/admin/acls` | List `resource_acls` for a document or section |
+| `PUT` | `/v1/admin/acls` | Upsert allow/deny ACL grants (`ACL_CHANGED` outbox event) |
+| `DELETE` | `/v1/admin/acls/{acl_id}` | Revoke an ACL entry (`ACL_CHANGED` outbox event) |
 | `GET` | `/v1/admin/entities/review` | List borderline entity-resolution candidates (paginated) |
 | `POST` | `/v1/admin/entities/resolve` | Approve or reject a merge; add a tenant glossary synonym |
+| `POST` | `/v1/admin/dsar/export` | Export a data subject's turns, claims, citations, and feedback |
+| `POST` | `/v1/admin/dsar/erase` | Execute formal GDPR tombstone (single doc) or tenant-wide crypto-erasure |
 | `GET` | `/v1/healthz` | Liveness (no auth, no datastore call) |
 | `GET` | `/v1/readyz` | Readiness (checks Postgres, Neo4j, Redis) |
 | `GET` | `/v1/metrics` | Prometheus scrape (internal network only) |
@@ -66,7 +75,12 @@ Request:
 
 ```json
 {
+  "document_id": null,
   "filename": "Q3_Vendor_Invoices.xlsx",
+  "title": "Q3 Vendor Invoices",
+  "doc_type": "xlsx",
+  "source_system": "upload",
+  "external_source_uri": "upload://finance/Q3_Vendor_Invoices.xlsx",
   "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "size_bytes": 418240,
   "allowed_roles": ["finance_analyst", "tenant_admin"]
@@ -84,9 +98,7 @@ Response `201 Created`:
 }
 ```
 
-`document_id` is created immediately in `status = "draft"` so the client has a stable handle before
-the upload completes. `size_bytes` is advisory; the authoritative limit is enforced at quarantine
-(`413`).
+Supply `document_id` when uploading a new revision (`v2`) of an existing document; omit it (or pass `null`) to allocate a new `document_id` immediately in `status = "draft"` and convert `allowed_roles` into initial `resource_acls` rows. `size_bytes` is advisory; the authoritative limit is enforced at quarantine (`413`). If `POST /v1/batches` detects a `content_sha256` matching a soft-deleted document still inside the 30-day grace window ([ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md)), the worker re-activates the document under the caller's verified ACLs and re-projects to Neo4j without re-running Docling/VLM extraction.
 
 ### POST /v1/batches
 
@@ -124,17 +136,18 @@ Per-file status uses exactly one vocabulary, owned by [Database Design.md](Datab
 }
 ```
 
-`ingestion_status` ∈ `pending | quarantined | parsing | embedding | indexed | failed | superseded`
-(see the status map in the database document). A client must treat an unknown value as `pending`.
+`ingestion_status` ∈ `pending | quarantine_passed | quarantined | parsing | embedding | indexed | failed | superseded`
+(see [Database Design.md](Database%20Design.md) §9; `quarantined` denotes a security-rejected upload). A client must treat an unknown value as `pending`.
 
 ### GET /v1/evidence/{evidence_id}
 
-Returns the verification payload behind one citation. `evidence_id` is a row in `evidence_items`
-and is only readable by a principal authorized for the underlying document.
+Returns the verification payload behind one citation. `evidence_id` is a globally unique UUID in
+`evidence_items` and is only readable by a principal authorized for the underlying document.
 
 ```json
 {
-  "evidence_id": "E2",
+  "evidence_id": "c7f1a410-8a1e-4b3b-92c0-9d0e1a2b3c4d",
+  "display_label": "E2",
   "type": "pdf_passage",
   "document_id": "2c8a91ef-...",
   "version_id": "1b9d...",
@@ -159,7 +172,7 @@ Request (`Accept: text/event-stream`):
 }
 ```
 
-`mode` ∈ `auto | fast | multi_hop | sql`; `auto` lets the adaptive router decide.
+`mode` ∈ `auto | fast | multi_hop | sql | global`; `auto` lets the adaptive router classify into `single_hop | multi_hop | aggregation | global_thematic | clarify | out_of_domain`.
 
 Stream response (`200 OK`, `Content-Type: text/event-stream`):
 
@@ -176,19 +189,23 @@ data: {"seq":3,"step":"nli_audit","label":"Verified 4 citations (nli_pass_rate 1
 event: evidence_trace
 data: {
   "evidence_lookup": {
-    "E1": {"type":"sql","document_id":"9b1deb4d-...","safe_sql":"SELECT SUM(penalty_usd) FROM q3_invoices WHERE vendor = 'Apex Logistics' LIMIT 50","rows":[{"sum":42500}]},
-    "E2": {"type":"pdf_passage","document_id":"2c8a91ef-...","page_number":7,"bbox":[72.4,310.2,512.0,348.8],"anchor_quote":"Quarterly SLA penalties shall not exceed $40,000 effective Jan 1, 2026."}
+    "a11b2c3d-0001-4000-8000-000000000001": {"display_label":"E1","type":"sql","document_id":"9b1deb4d-...","safe_sql":"SELECT SUM(penalty_usd) FROM q3_invoices WHERE vendor = 'Apex Logistics' LIMIT 50","rows":[{"sum":42500}]},
+    "c7f1a410-8a1e-4b3b-92c0-9d0e1a2b3c4d": {"display_label":"E2","type":"pdf_passage","document_id":"2c8a91ef-...","page_number":7,"bbox":[72.4,310.2,512.0,348.8],"anchor_quote":"Quarterly SLA penalties shall not exceed $40,000 effective Jan 1, 2026."}
   },
   "subgraph": {"nodes":["Apex Logistics","2026 SLA Addendum"],"edges":["GOVERNED_BY"]}
 }
 
 event: answer
 data: {
+  "routed_intent": "multi_hop",
   "sentences": [
-    {"text":"Apex Logistics accrued $42,500 in Q3 SLA penalties [E1].","evidence_ids":["E1"],"nli_score":0.99},
-    {"text":"This exceeds the $40,000 quarterly cap in the 2026 addendum by $2,500 [E1][E2].","evidence_ids":["E1","E2"],"nli_score":0.96}
+    {"text":"Apex Logistics accrued $42,500 in Q3 SLA penalties [E1].","evidence_ids":["a11b2c3d-0001-4000-8000-000000000001"],"nli_score":0.99},
+    {"text":"This exceeds the $40,000 quarterly cap in the 2026 addendum by $2,500 [E1][E2].","evidence_ids":["a11b2c3d-0001-4000-8000-000000000001","c7f1a410-8a1e-4b3b-92c0-9d0e1a2b3c4d"],"nli_score":0.96}
   ],
   "abstained": false,
+  "conflict_detected": false,
+  "clarification_questions": [],
+  "missing_facts": [],
   "cache_layer_hit": "none",
   "degradation_tier": "none"
 }
@@ -204,13 +221,22 @@ data: {"trace_id":"lf_trace_8841a9","total_ms":3620,"tokens_used":4180}
 | Event vocabulary | Exactly `status`, `evidence_trace`, `answer`, `done`, `error`, and `ping`. `done` is always last on success. |
 | Ordering | Every event carries a monotonic `seq`. A client must discard out-of-order events rather than render them. |
 | `degradation_tier` | ∈ `none \| hybrid \| vector_bm25 \| bm25`. `none` means full hybrid retrieval succeeded. |
-| Abstention | `abstained: true` with `missing_facts: [...]`; never an empty `sentences` array with no explanation. |
+| Abstention & clarify | `out_of_domain` or insufficient evidence sets `abstained: true` with `missing_facts: [...]`. `clarify` returns `abstained: false` and `clarification_questions: [...]` with `sentences: []`. |
+| Conflicts | Cross-document contradictions set `conflict_detected: true` and surface both dated sources in `sentences` rather than failing the request. |
 | Keep-alive | A `ping` event is emitted every 15 s while the agent is thinking, so proxies do not close the stream. |
-| Resume | On reconnect the client sends `Last-Event-ID`; the server replays events with a greater `seq`, or emits a single `error` with `retryable: true` if the run has been garbage-collected. |
+| Resume | SSE frames are buffered in a tenant-scoped Redis Stream (`300 s` TTL). On reconnect the client sends `Last-Event-ID`; after `SecurityContext` verification, the server replays events with a greater `seq`, or emits `error` (`retryable: true`) if expired. |
 | Error mid-stream | `event: error` with the problem-details body below, then the stream closes. A stream that dies without `done` or `error` is a client-visible failure. |
 
-A citation's `evidence_id` is stable for the lifetime of the session record and is fetchable via
-`GET /v1/evidence/{evidence_id}`.
+A citation's `evidence_id` is a globally unique UUID fetchable via `GET /v1/evidence/{evidence_id}`.
+
+### Admin, feedback & governance endpoints
+
+- **`GET /v1/admin/entities/review`:** Returns `{ "items": [{ "candidate_id", "source_entity_id", "source_name", "target_entity_id", "target_name", "entity_type", "similarity_score", "status" }], "next_cursor" }`.
+- **`POST /v1/admin/entities/resolve`:** Request `{ "candidate_id", "decision": "approve" | "reject", "synonym_alias": "..." }`; response `200 OK` `{ "candidate_id", "status", "merged_entity_id" }`.
+- **`PUT /v1/admin/acls` & `DELETE /v1/admin/acls/{acl_id}`:** Upsert or revoke document/section `allow` or `deny` grants for a `principal_id`; emits `ACL_CHANGED` in `transactional_outbox`.
+- **`POST /v1/feedback`:** Request `{ "turn_id", "claim_id": null, "feedback_type": "accurate" | "inaccurate" | "unsupported_claim" | "wrong_source" | "missed_conflict" | "unnecessary_refusal", "comment": "..." }`; returns `201 Created`.
+- **`POST /v1/documents/{document_id}/reindex`:** Enqueues re-indexing of the current version and returns `202 Accepted`.
+- **`POST /v1/admin/dsar/export` & `POST /v1/admin/dsar/erase`:** Initiates subject access export or formal GDPR erasure (single-document tombstoning or tenant-wide crypto-shredding per [DATA-PRIVACY.md](DATA-PRIVACY.md) §4–5).
 
 ## 5.5 Error envelope (RFC 9457)
 
@@ -260,8 +286,8 @@ emitted `{"error":{"code","message",…}}`, which is not that format. The requir
 | `MALWARE_DETECTED` | 422 | ClamAV verdict; object quarantined and never parsed | no |
 | `DECOMPRESSION_LIMIT` | 422 | ZIP/XML expansion ratio exceeded | no |
 | `SQL_POLICY_VIOLATION` | 422 | Generated SQL rejected by the AST allowlist | no |
+| `TABLE_TOO_LARGE` | 422 | Parquet table exceeds DuckDB per-table memory cap | no |
 | `EVIDENCE_INSUFFICIENT` | 422 | Request cannot be answered from the corpus; body carries `missing_facts` | no |
-| `CONFLICT_UNRESOLVED` | 422 | Sources disagree and the client must choose (`?resolve=` param) | no |
 | `RATE_LIMITED` | 429 | Tenant TPM/RPM exhausted; `Retry-After` present | yes, after `Retry-After` |
 | `BUDGET_EXCEEDED` | 429 | Per-request iteration/token ceiling reached | no |
 | `DEGRADED_SERVICE` | 503 | A dependency is circuit-broken; response may still be usable at a lower `degradation_tier` | yes, with backoff |

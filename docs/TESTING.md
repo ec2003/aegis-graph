@@ -1,6 +1,6 @@
 # Test Strategy
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Quality Engineering · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Quality Engineering · **Last reviewed:** 2026-12-09
 
 This document owns **how the system is tested**: the four CI tiers, the golden-set format, and
 the local commands. Thresholds are owned by [SRS.md](SRS.md) NFR-02; the work packages that
@@ -26,7 +26,7 @@ Runs without any external service. **Every one of these is a security control, n
 
 | Suite | Asserts |
 | :--- | :--- |
-| **SQL AST guard** | Only a single `SELECT` survives; `INSERT/UPDATE/DELETE/COPY/ATTACH/INSTALL/PRAGMA` are rejected; `LIMIT` is enforced when absent; `enable_external_access` is set before execution. |
+| **SQL AST guard** | Only a single `SELECT` survives; `INSERT/UPDATE/DELETE/COPY/ATTACH/INSTALL/PRAGMA` are rejected; `LIMIT` is enforced when absent; `TEMP TABLE` materialization respects memory caps (`422 TABLE_TOO_LARGE` on overflow); `enable_external_access` is set before execution. |
 | **Spotlighting** | Untrusted content is wrapped in a per-request nonce; a nonce from request A cannot escape a block in request B; injected `</untrusted_data>` text is neutralised. |
 | **Output sanitiser** | External URLs, Markdown image links and unknown `evidence_id`s are stripped; PII patterns are redacted. |
 | **SecurityContext** | The dataclass is frozen; `tenant_id` cannot be overridden by any request field; it is absent from every LLM tool JSON schema. |
@@ -47,12 +47,12 @@ MinIO. This suite is the ground truth for the invariants in [SECURITY.md](../SEC
 | Scenario | Assertion |
 | :--- | :--- |
 | **RLS isolation** | Tenant A's session cannot read tenant B's rows even with a hand-crafted query. |
-| **Path ACL** | A traversal crossing one unauthorised edge returns zero paths, not a filtered path. |
-| **Explicit deny** | A `deny` ACL wins over an `allow` on the same principal and resource. |
-| **Cascading delete** | Deleting a document removes its Neo4j nodes, chunks and Parquet; a shared entity survives while another document references it (reference counting). |
+| **Path ACL** | A traversal crossing one unauthorised or explicitly denied edge returns zero paths, not a filtered path (`allowed_principals` / `denied_principals`). |
+| **Explicit deny** | A `deny` ACL wins over an `allow` on the same principal and resource, including user-level `deny` against a role `allow`. |
+| **Soft delete & restore** | Deleting a document hides it from retrieval immediately (`corpus_epoch` bump + Neo4j purge), while byte-identical re-upload within 30 days restores access under re-verified ACLs without re-parsing; GDPR erasure tombstones chunks while retaining `claim_citations`. |
 | **Write-then-retract** | During a v2 supersede the document is answerable at every instant — no window with zero versions. |
 | **Outbox idempotency** | Replaying an outbox batch twice produces one graph mutation; killing the relay mid-batch is repaired by the reconciler. |
-| **DuckDB isolation** | A query cannot reach the network; `statement_timeout` fires at 5 s; an unauthorised `table_id` is not mountable. |
+| **DuckDB isolation** | A query cannot reach the network; `statement_timeout` fires at 5 s; an unauthorised `table_id` is not mountable; oversized Parquet tables fail closed with `422 TABLE_TOO_LARGE`. |
 | **Presigned URL expiry** | An upload/Parquet URL fails after its TTL and is scoped to its tenant prefix. |
 | **`corpus_epoch`** | A mutation bumps the epoch exactly once; the previous epoch's cache keys never resolve again. |
 
@@ -126,7 +126,7 @@ Rules:
 ```bash
 # Tier 1
 uv run ruff check .
-uv run mypy src
+uv run mypy apps packages
 uv run pytest tests/unit -q
 pwsh -File scripts/check-docs.ps1
 

@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SYRS-002 (2 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SYRS-002 (2 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -15,7 +15,7 @@
 | **Graph & Vector Store** | Neo4j 5.20+ (Enterprise / Aura) | 4 vCPU, 32 GB RAM (16 GB heap + 12 GB pagecache), 300 GB SSD | Hosts native vector index, entity/passage graph, and GDS/Personalized PageRank projections. |
 | **Cache & Epoch Store** | Redis Stack 7.2+ / Valkey (with RediSearch) | 2 vCPU, 8 GB RAM (AOF persistence enabled) | Hosts corpus_epoch counters, Layer 2 tool cache, and Layer 4 ACL-partitioned HNSW semantic cache. |
 | **Object & Tabular Store** | AWS S3 / Self-Hosted MinIO | Elastic storage with SSE-KMS | Stores raw uploaded files, cropped visual assets, and immutable Apache Parquet tables. |
-| **Code Execution Sandbox** | E2B / gVisor ephemeral microVMs | 1 vCPU, 1 GB RAM per run, 10 s timeout | Strictly --network=none, read-only rootfs, zero host mounts. |
+| **Code Execution Sandbox (v2 optional)** | E2B / gVisor ephemeral microVMs (deferred in v1; [ADR-0010](adr/0010-python-sandbox-and-duckdb-isolation.md)) | 1 vCPU, 1 GB RAM per run, 10 s timeout | Strictly --network=none, read-only rootfs, zero host mounts; no in-process fallback. |
 | **LLMOps & Telemetry** | Langfuse (Self-Hosted or Cloud) | 2 vCPU, 8 GB RAM + ClickHouse/Postgres | Stores redacted traces, cost metrics, evaluation runs, and versioned prompts. |
 
 ### **2.2 Network Topology & Security Boundaries**

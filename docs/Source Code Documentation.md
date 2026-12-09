@@ -1,12 +1,13 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
 ## **6. Source Code Documentation**
 
 **This is the target layout, not the current repository state.** The repository today contains a
-single placeholder package at `src/aegis_graph/__init__.py`; the tree below is what
-[WBS 1.2](WBS.md) will create. Nothing in this section should be read as a claim that code exists.
+single placeholder package at `src/aegis_graph/__init__.py`; WBS 1.2 replaces that placeholder with
+a `uv` workspace covering `apps/api`, `apps/worker`, and `packages/core` as drawn below. Nothing in
+this section should be read as a claim that code exists.
 
 
 ### **6.1 Monorepo Repository Layout**
@@ -45,10 +46,10 @@ aegisgraph/
 | :---- | :---- | :---- |
 | core/security/context.py | SecurityContext (frozen dataclass) | Server-injected (tenant_id, user_id, roles). Never exposed in LLM tool JSON schemas; passed explicitly to every DB/storage adapter. |
 | core/security/spotlighting.py | SpotlightingGuard.wrap(items) | Generates a cryptographic per-request nonce and encapsulates untrusted evidence strings in <untrusted_data_{nonce}> blocks. |
-| core/security/output_sanitizer.py | OutputSanitizer.clean(answer, ctx) | Strips external Markdown image links (![...](http...)), validates every cited evidence_id against ctx, and redacts secret/PII patterns. |
+| core/security/output_sanitizer.py | OutputSanitizer.clean(answer, ctx) | Strips external Markdown image links (![...](http...)) and raw external URLs, validates every cited evidence_id against ctx, and redacts leaked credential/secret patterns (authorized PII vault tokens are re-identified at the trusted API boundary per ADR-0008). |
 | core/cache/cache_manager.py | AgentCacheManager | Manages get_corpus_epoch, bump_corpus_epoch, @cached_tool decorator (Layer 2), and get/set_semantic_response with _extract_strict_tokens collision guardrails (Layer 4). |
-| core/retrievers/duckdb_sandbox.py | execute_duckdb_secure(ctx, table_map, raw_sql) | Validates single SELECT via sqlglot, checks PostgreSQL ACLs, mounts 60s presigned Parquet views, runs SET enable_external_access = false, and returns bounded Markdown rows. |
-| core/retrievers/neo4j_acl.py | Neo4jACLRetriever.traverse(ctx, seed_keys) | Executes path-wide role-filtered Cypher queries (ALL(rel IN rels ...)), returning authorized triples and passage bbox metadata. |
+| core/retrievers/duckdb_sandbox.py | execute_duckdb_secure(ctx, table_map, raw_sql) | Validates single SELECT via sqlglot, checks PostgreSQL ACLs, materializes 60s presigned Parquet URLs into memory-capped TEMP TABLEs (`temp_directory=''`, failing with 422 on overflow), runs SET enable_external_access = false, and returns bounded Markdown rows (ADR-0010). |
+| core/retrievers/neo4j_acl.py | Neo4jACLRetriever.traverse(ctx, seed_keys) | Executes path-wide principal-filtered explicit-deny Cypher queries (`ANY(p IN rel.allowed_principals ...) AND NONE(p IN rel.denied_principals ...)`), returning authorized triples and passage bbox metadata. |
 | core/agent/state.py | HybridAgentState, EvidenceItem, CitedSentence | Typed LangGraph state and Pydantic structured output schemas linking every synthesized sentence to verifiable evidence_ids. |
 | core/agent/router.py | AdaptiveComplexityRouter.route(state) | Routes queries to fast single-hop vs. multi-hop Planner/Verifier branches and activates the Degradation Ladder on downstream circuit-breaker trips. |
 | core/agent/nli_auditor.py | NLIAuditor.verify(sentences, evidence_lookup) | Runs local DeBERTa entailment scoring on (premise=evidence, hypothesis=sentence); triggers revision or abstention when score is below threshold. |
@@ -59,7 +60,7 @@ aegisgraph/
 | Variable | Component | Purpose |
 | :---- | :---- | :---- |
 | DATABASE_URL | api, worker | PostgreSQL connection string (with RLS-enforcing app role). |
-| NEO4J_URI, NEO4J_AUTH | api, worker | Neo4j Bolt URI and least-privilege credentials. |
+| NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD | api, worker | Neo4j Bolt URI and least-privilege credentials. |
 | REDIS_URL | api, worker | Redis Stack / Valkey URL for corpus_epoch and Layer 2/4 caches. |
 | S3_ENDPOINT, S3_BUCKET, KMS_KEY_POLICY | api, worker | S3/MinIO object storage and per-tenant SSE-KMS configuration. |
 | LLM_MODEL_FAST, LLM_MODEL_SYNTH | api, worker | Pinned model snapshot identifiers (floating aliases rejected at startup). |
@@ -81,7 +82,7 @@ the six pinned model roles required by [ADR-0005](adr/0005-model-pinning-and-pro
 Also required and omitted from the v1.0 table: `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`,
 `LLM_ZERO_DATA_RETENTION`, `TENANT_TPM_LIMIT`, `TENANT_RPM_LIMIT`, `AGENT_MAX_TOOL_CALLS`,
 `CELERY_BROKER_URL`, `QUEUE_HEAVY_CONCURRENCY`, `QUEUE_FAST_CONCURRENCY`, `DUCKDB_ROW_LIMIT`,
-`SANDBOX_MICROVM_PROVIDER`, `PII_VAULT_ENABLED`, `CLAMAV_HOST`, `JWT_JWKS_URL`,
+`SANDBOX_MICROVM_PROVIDER`, `DUCKDB_MEMORY_LIMIT_MB`, `DUCKDB_MAX_TABLE_BYTES`, `PII_VAULT_ENABLED`, `CLAMAV_HOST`, `JWT_JWKS_URL`,
 `CORS_ALLOWED_ORIGINS`.
 
 **Validation rule.** Configuration is validated at startup against a typed schema; an unknown

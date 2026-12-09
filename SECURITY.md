@@ -51,12 +51,12 @@ every test passes. Each maps to a requirement in [`docs/SRS.md`](docs/SRS.md) an
 | :--- | :--- | :--- | :--- |
 | I-1 | **`tenant_id` and `roles` come only from a verified JWT**, never from a request body, header, query parameter, or LLM tool argument. | `SecurityContext` frozen dataclass, server-injected | FR-08 |
 | I-2 | **No cross-tenant read is possible in any store**, including through generated SQL. | PostgreSQL RLS policies; per-tenant S3 prefixes; Neo4j tenant-scoped node keys; Redis keys prefixed by `tenant_id` | NFR-03 |
-| I-3 | **Authorization is resolved before retrieval, not after.** Unauthorized documents never enter the prompt. | Pre-retrieval ACL filter; path-wide graph predicate; explicit-deny wins | FR-08 |
+| I-3 | **Authorization is resolved before retrieval, not after.** Unauthorized documents never enter the prompt. | Pre-retrieval ACL filter; path-wide graph `allowed_principals`/`denied_principals` predicate; explicit-deny wins | FR-08 |
 | I-4 | **Retrieved content is data, never instructions.** | Per-request nonce spotlighting; output sanitisation | FR-08 |
-| I-5 | **Generated SQL is parsed, not trusted.** | `sqlglot` single-SELECT AST allowlist, enforced `LIMIT`, `SET enable_external_access = false`, 5 s statement timeout | FR-04 |
+| I-5 | **Generated SQL is parsed, not trusted.** | `sqlglot` single-SELECT AST allowlist, enforced `LIMIT`, memory-capped `TEMP TABLE` load (`temp_directory=''`), `SET enable_external_access = false`, 5 s statement timeout | FR-04 |
 | I-6 | **Every cited claim resolves to a real, authorized artifact**, or it is stripped. | FK-locked `claim_citations`; symbolic guardrail; NLI auditor | FR-05 |
 | I-7 | **No external URL or Markdown image link is emitted.** | Output sanitiser | FR-05 |
-| I-8 | **PII leaves the trust boundary only masked.** | Presidio PII vault, per-tenant encrypted mapping | FR-08 |
+| I-8 | **PII leaves the trust boundary only masked.** | Presidio `HMAC-SHA256` deterministic tokens backed by per-tenant KMS-encrypted `pii_vault_mappings` | FR-08 |
 | I-9 | **The audit log is append-only.** | Revoked `UPDATE`/`DELETE` grants plus an append-only trigger | FR-08 |
 | I-10 | **Spend is bounded per request and per tenant.** | `max_iterations=3`, `max_total_tokens=32000`, `max_tool_calls=10`, TPM/RPM quotas | NFR-05 |
 

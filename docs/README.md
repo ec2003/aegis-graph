@@ -1,6 +1,6 @@
 # AegisGraph Documentation Index
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-07
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
 
 This directory is the **single entry point** to the AegisGraph documentation suite. Read this
 page first. It tells you what each document owns, in what order to read them, and the rules
@@ -149,12 +149,11 @@ Tracked openly so they are not mistaken for completeness:
 | Gap | Why it matters | Owner |
 | :--- | :--- | :--- |
 | No **tutorial** or **quick start** | Diátaxis requires a learning path; today none exists because nothing runs | Eng, at first vertical slice |
-| No **UI/UX specification** | FR-05 (bbox highlighter, SQL drawer, subgraph drawer) is a requirement with no design | Frontend |
-| No **machine-readable `openapi.yaml`** | API contract is prose; blocks codegen and contract tests | Backend |
-| **Eval dataset schema** undocumented | `golden_set_*.jsonl` referenced by TDD §4.4, format undefined | QA/Eval |
-| **Ontology versioning** undocumented | `ONTOLOGY_VERSION` gates backfills; the ontology itself has no spec | ML |
-| **Prompt registry contract** undocumented | `prompts/` is a layout entry with no versioning or Langfuse sync rule | ML |
-| **Cost model** absent | NFR-05 caps spend; there is no $/query or tenant quota model | Product/FinOps |
+| **UI/UX specification** | FR-05 (bbox highlighter, SQL drawer, subgraph drawer) needs design before Sprint 5 | Frontend |
+| **Machine-readable `openapi.yaml`** | API contract is prose; blocks codegen and contract tests (DoR for Sprint 1) | Backend |
+| **Ontology versioning** | `ONTOLOGY_VERSION` gates backfills; `ontology.yaml` schema needed before Sprint 1 | ML |
+| **Prompt registry contract** | `prompts/` YAML-to-Langfuse sync rule needed before Sprint 2 | ML |
+| **Cost model** | NFR-05 caps spend and `eval_runs.total_cost_usd` logs it; $/query target model still needed | Product/FinOps |
 
 ---
 
