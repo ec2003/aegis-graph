@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13
 
 An ADR records **one binding decision, its context, and its consequences**. Decisions are never
 rewritten: to change one, add a new ADR that supersedes it and update the `Status` line here.
@@ -21,6 +21,7 @@ ADR-0007, which is what allows the rest of the suite to be internally consistent
 | [0008](0008-acl-projection-and-pii-vault.md) | Principal-based graph ACL projection and HMAC PII vault | Accepted | [0003](0003-schema-of-record.md) §3 (partial) | v1.0 review: explicit-deny graph projection + deterministic PII vault |
 | [0009](0009-citation-locking-and-erasure-lifecycle.md) | Citation locking and two-tier document deletion lifecycle | Accepted | — | v1.0 review: SQL/graph provenance + 30-day soft-delete grace vs GDPR erasure |
 | [0010](0010-python-sandbox-and-duckdb-isolation.md) | DuckDB TEMP TABLE materialization and v1 Python sandbox deferral | Accepted | — | v1.0 review: DuckDB memory-capped isolation + no in-process Python fallback |
+| [0011](0011-observability-logging-and-trace-correlation.md) | Structured application logging, W3C trace correlation, and fail-closed audit/redaction | Accepted | — | v1.0 review: 4 observability planes, W3C `trace_id`, `structlog` + fail-closed redaction/audit |
 
 ## Template
 

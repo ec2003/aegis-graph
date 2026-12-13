@@ -1,6 +1,6 @@
 # Test Strategy
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Quality Engineering · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Quality Engineering · **Last reviewed:** 2026-12-13
 
 This document owns **how the system is tested**: the four CI tiers, the golden-set format, and
 the local commands. Thresholds are owned by [SRS.md](SRS.md) NFR-02; the work packages that
@@ -32,8 +32,9 @@ Runs without any external service. **Every one of these is a security control, n
 | **SecurityContext** | The dataclass is frozen; `tenant_id` cannot be overridden by any request field; it is absent from every LLM tool JSON schema. |
 | **Agent ceilings** | Iteration, token and tool-call ceilings trip at exactly the configured bound, not one past it. |
 | **Model pin validation** | An alias such as `gpt-4o` fails startup; a pinned snapshot passes ([ADR-0005](adr/0005-model-pinning-and-provider-policy.md)). |
+| **Observability & redaction** | Synthetic C2/C3 canaries (chunk text, `user_query`, Bearer JWT, S3 presigned URL with `X-Amz-Signature`, SQL literal, email/SSN, filename) never survive `structlog`, third-party `stdlib` loggers (`httpx`, `asyncpg`, `uvicorn`), `Pydantic` errors, or Langfuse/OTel span redaction; raising `__repr__`/cyclic objects fail closed to `"[REDACTION_ERROR]"` and drop unredactable trace spans; `LOG_REDACTION_STRICT=true` raises on disallowed `aegis.*` keys; untrusted `traceparent` is ignored when `LOG_TRUST_TRACEPARENT=false` and accepted when `true`; canonical W3C 32-hex `trace_id` populates RFC 9457 errors and Langfuse spans ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)). |
 | **Docs gate** | `pwsh -File scripts/check-docs.ps1` |
-| **Static analysis** | `ruff`, `mypy --strict` on `core/security/` and `core/retrievers/`, Trivy scan |
+| **Static analysis** | `ruff`, `mypy --strict` on `core/security/`, `core/retrievers/`, `core/observability/redaction.py`, and `core/observability/audit.py`, Trivy scan |
 
 LLM calls are replayed from **VCR cassettes**. A cassette must contain a pinned model id and
 must be scrubbed of PII and real document text; a cassette recorded against an unpinned alias
@@ -55,6 +56,8 @@ MinIO. This suite is the ground truth for the invariants in [SECURITY.md](../SEC
 | **DuckDB isolation** | A query cannot reach the network; `statement_timeout` fires at 5 s; an unauthorised `table_id` is not mountable; oversized Parquet tables fail closed with `422 TABLE_TOO_LARGE`. |
 | **Presigned URL expiry** | An upload/Parquet URL fails after its TTL and is scoped to its tenant prefix. |
 | **`corpus_epoch`** | A mutation bumps the epoch exactly once; the previous epoch's cache keys never resolve again. |
+| **Audit fail-closed & immutability** | A simulated DB failure on `security_audit_logs` aborts query, ACL, and DSAR endpoints with `500 INTERNAL` and rolls back mutations; `UPDATE`/`DELETE` on `security_audit_logs` is rejected by trigger and revoked grants (I-9, [ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)). |
+| **Async trace propagation** | `POST /v1/batches` → Celery worker → `transactional_outbox.trace_id` → `outbox_relay` emits `origin_trace_id` matching the originating HTTP W3C `trace_id` ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)). |
 
 ### Tier 3 — retrieval quality (Ragas smoke)
 
@@ -144,7 +147,7 @@ uv run python evals/run_eval.py --suite full
 
 | Area | Target | Rationale |
 | :--- | :--- | :--- |
-| `core/security/`, `core/retrievers/duckdb_sandbox.py` | **100% branch** | Every uncovered branch is a bypass. |
+| `core/security/`, `core/retrievers/duckdb_sandbox.py`, `core/observability/redaction.py`, `core/observability/audit.py` | **100% branch** | Every uncovered branch is a bypass, data leak, or audit gap. |
 | `core/cache/` | ≥ 95% | Epoch bugs cause silent staleness, not crashes. |
 | `core/agent/` | ≥ 85% | LLM paths are partly cassette-replayed. |
 | Everything else | ≥ 80% | Baseline. |

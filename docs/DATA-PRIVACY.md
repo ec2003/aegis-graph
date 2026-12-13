@@ -1,6 +1,6 @@
 # Data Privacy & Retention
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Security · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Security · **Last reviewed:** 2026-12-13
 
 Operationalises NFR-06 in [SRS.md](SRS.md) under the compliance baseline fixed by
 [ADR-0007](adr/0007-compliance-baseline.md): **GDPR as a processor, SOC 2 Type II readiness**;
@@ -23,13 +23,12 @@ is uploaded and why. Two consequences shape the design:
 | Class | Examples | Stores | Handling |
 | :--- | :--- | :--- | :--- |
 | **C0 — Public** | Product docs, this repository | Git | Unrestricted |
-| **C1 — Internal** | Aggregate metrics, cost data, model pins | Langfuse, metrics | No tenant content; access-logged |
+| **C1 — Internal** | Aggregate metrics, cost data, model pins, Application Logs (`tenant_id` + W3C `trace_id` only) | Langfuse, metrics, cluster log store (`stdout`) | No tenant content or user identifiers; access-logged |
 | **C2 — Confidential** | Tenant document text, chunks, embeddings, graph nodes | S3, PostgreSQL, Neo4j, Redis | Tenant-scoped; encrypted at rest; never logged |
 | **C3 — Restricted** | PII spans, the PII vault mapping, credentials, JWT signing keys | PostgreSQL (encrypted), secret manager | Encrypted; named-role access; never exported |
-| **C4 — Derived sensitive** | Answer text and citations (they quote C2/C3 content) | `qa_turns`, `answer_claims`, `claim_citations` | Treated as C2 for retention, C3 for export |
+| **C4 — Derived sensitive / Restricted Audit** | Answer text and citations (`qa_turns`, `answer_claims`, `claim_citations`); authenticated security audit trail (`security_audit_logs`, including `executed_sql` and `client_ip`) | PostgreSQL (RLS), encrypted WORM bucket (`security_audit_logs`) | Treated as C2 for retention, C3 for export; `security_audit_logs` keeps masked tokens for PII-vault tenants and is never mirrored to Application Logs |
 
-**Rule:** anything in C2 or above is never written to an application log, a trace, an error
-message, a test fixture or a Git commit. Langfuse traces pass through a redactor before export.
+**Rule:** anything in C2 or above — as well as `user_principal_id`, `external_idp_id`, raw filenames, SQL literals, and client IPs — is never written to an Application Log, a Telemetry Trace, an error message, a test fixture or a Git commit. Application Logs and Langfuse/OTel traces pass through the shared fail-closed redactor before emission ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)).
 
 ## 3. Retention schedule
 
@@ -45,6 +44,7 @@ message, a test fixture or a Git commit. Langfuse traces pass through a redactor
 | `security_audit_logs` | **7 years, append-only** | No `UPDATE`/`DELETE` grant; WORM bucket export | SOC 2 / audit |
 | `eval_runs`, `eval_case_results` | 2 years | Standard | Reproducibility |
 | Langfuse traces | 30 days, redacted | Provider TTL | Troubleshooting |
+| Application Logs | **30 days**, C1 only | `stdout` JSON → cluster log store TTL ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)) | Operational diagnostics |
 | `pii_vault_mappings` | Life of the document + retention window | KMS-encrypted per tenant (`HMAC-SHA256` tokens); deleted on erasure | Re-identification for display only |
 | `artifact_cache` | Life of the version + 30-day soft-delete grace | Tenant-scoped + RLS; purged on GDPR erasure or grace expiry | Anti-DDoS re-upload cache |
 | Redis caches | TTL-bound (12–24 h) | Native TTL + `corpus_epoch` | Disposable |

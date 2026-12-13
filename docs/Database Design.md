@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -504,6 +504,7 @@ CREATE TABLE transactional_outbox (
     event_type   TEXT NOT NULL
                  CHECK (event_type IN ('DOC_INDEXED','DOC_SUPERSEDED','DOC_DELETED','ACL_CHANGED')),
     payload      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    trace_id     TEXT, -- originating W3C 32-hex trace_id for outbox_relay span links (ADR-0011)
     attempts     SMALLINT NOT NULL DEFAULT 0,
     last_error   TEXT,
     available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -520,7 +521,9 @@ CREATE TABLE outbox_dead_letters (
     moved_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Immutable security audit trail (FR-08, invariant I-7, SECURITY.md).
+-- Immutable security audit trail (FR-08, invariant I-9, SECURITY.md; ADR-0011).
+-- Authenticated, tenant-RLS events only (pre-auth 401 failures log to Application Logs + metrics).
+-- Writes are fail-closed: same ACID transaction for mutations, committed before response release on reads.
 CREATE TABLE security_audit_logs (
     audit_id              BIGSERIAL PRIMARY KEY,
     occurred_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
