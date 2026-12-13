@@ -1,6 +1,6 @@
 # Glossary & Ubiquitous Language
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13
 
 Every domain term used normatively by the suite, defined once. If a document needs a term
 that is not here, add it here first. See [README.md](README.md) for the index.
@@ -109,3 +109,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Ragas** | The RAG evaluation framework supplying faithfulness / answer-relevance / context-precision metrics. |
 | **Golden set** | A curated, labelled question set with expected evidence, used as the regression benchmark. Schema owned by [TESTING.md](TESTING.md). |
 | **Langfuse** | LLMOps platform: prompt registry, redacted traces, cost, eval runs, canary health. |
+| **Application Log** | Ephemeral, C1-only operational diagnostics emitted by `rag-api` and `rag-worker` as structured JSON to `stdout`, using static dotted event names, `tenant_id`, and W3C `trace_id` with zero C2/C3 or user-identity fields. **(ADR)** |
+| **Security Audit Record** | An append-only, tenant-RLS-enforced compliance row in PostgreSQL `security_audit_logs` (invariant I-9, 7-year retention + WORM export) recording authenticated security and governance actions fail-closed. **(ADR)** |
+| **Agent Trajectory** | Domain reasoning records persisted in PostgreSQL `qa_turns` and `agent_trace_steps` (plans, hops, tool calls, verification verdicts), subject to DSAR export and GDPR tombstoning. |
+| **Telemetry Trace** | Distributed OpenTelemetry spans and redacted Langfuse LLMOps traces unified under canonical W3C `trace_id`, exported asynchronously fail-open and dropped fail-closed on redactor failure. **(ADR)** |

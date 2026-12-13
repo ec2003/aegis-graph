@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Architecture Decision Record `0011`** (`docs/adr/0011-observability-logging-and-trace-correlation.md`): defines four canonical observability planes in `docs/GLOSSARY.md` (**Application Log**, **Security Audit Record**, **Agent Trajectory**, **Telemetry Trace**), unifies `trace_id` to W3C Trace Context 32-hex across HTTP/SSE/logs/audit/Celery/outbox/OTel/Langfuse, specifies `structlog` + `stdlib` `stdout`-only JSON logging, shared fail-closed C2/C3 redaction (`packages/core/observability/`), fail-closed tenant-RLS `security_audit_logs` vs. fail-open async telemetry export, and Tier-1/Tier-2 observability test suites in `docs/TESTING.md`.
+- **Observability contracts & schema additions**: nullable `trace_id TEXT` column on `transactional_outbox` (`docs/Database Design.md`), `LOG_FORMAT`, `LOG_TRUST_TRACEPARENT`, and `LOG_REDACTION_STRICT` in `.env.example` and `docs/Source Code Documentation.md` §6.3, `packages/core/observability/` + `apps/api/middleware.py` in §6.1–6.2, `C4 — Derived sensitive / Restricted Audit` classification for `security_audit_logs`, and 30-day Application Log retention in `docs/DATA-PRIVACY.md` §2–3.
 - **Architecture Decision Records `0008`–`0010`** closing gaps found in the v1.0 baseline review:
   principal-based Neo4j ACL projection (`allowed_principals`/`denied_principals`) and keyed
   `HMAC-SHA256` PII vault (`0008`), SQL/table citation FK locking plus two-tier 30-day
@@ -33,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Replaced Langfuse-owned `trace_id` (`lf_trace_...`) with canonical W3C 32-hex `trace_id` + `X-Trace-Id`/`traceparent` response headers in `docs/API Documentation.md` §5.1–5.5; fixed `security_audit_logs` invariant reference (`I-7` → `I-9`) in `docs/Database Design.md` §7.
 - Unified `routed_intent` / `mode` routing taxonomy, ingestion status `CHECK` constraints
   (`quarantine_passed` vs security-rejected `quarantined`, `draft` on `documents`), `doc_type`
   allowlist, `NEO4J_USER`/`NEO4J_PASSWORD` env contract, and `uv` workspace layout (`apps/api`,

@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -17,6 +17,7 @@ aegisgraph/
 ├── apps/  
 │   ├── api/                        # Lightweight FastAPI + SSE service (Dockerfile.api)  
 │   │   ├── main.py                 # App factory, JWT middleware, SecurityContext DI  
+│   │   ├── middleware.py           # W3C trace_id edge binding, single-boundary ASGI logging  
 │   │   ├── routers/                # documents.py, batches.py, chat.py, evidence.py, admin.py  
 │   │   └── sse.py                  # LangGraph astream_events -> SSE frame serializer  
 │   └── worker/                     # Heavy ML worker with baked models (Dockerfile.worker)  
@@ -26,6 +27,7 @@ aegisgraph/
 ├── packages/  
 │   └── core/                       # Shared domain logic, security, caching, agent graph  
 │       ├── security/               # context.py, spotlighting.py, output_sanitizer.py, rls.py  
+│       ├── observability/          # logging.py, redaction.py, tracing.py, audit.py (ADR-0011)  
 │       ├── cache/                  # cache_manager.py (4-layer + corpus_epoch)  
 │       ├── retrievers/             # neo4j_acl.py, duckdb_sandbox.py, hybrid_rerank.py  
 │       ├── agent/                  # state.py, router.py, graph.py, nli_auditor.py  
@@ -47,6 +49,10 @@ aegisgraph/
 | core/security/context.py | SecurityContext (frozen dataclass) | Server-injected (tenant_id, user_id, roles). Never exposed in LLM tool JSON schemas; passed explicitly to every DB/storage adapter. |
 | core/security/spotlighting.py | SpotlightingGuard.wrap(items) | Generates a cryptographic per-request nonce and encapsulates untrusted evidence strings in <untrusted_data_{nonce}> blocks. |
 | core/security/output_sanitizer.py | OutputSanitizer.clean(answer, ctx) | Strips external Markdown image links (![...](http...)) and raw external URLs, validates every cited evidence_id against ctx, and redacts leaked credential/secret patterns (authorized PII vault tokens are re-identified at the trusted API boundary per ADR-0008). |
+| core/observability/logging.py | configure_logging(service, settings), get_logger() | Configures `structlog` wrapping Python `stdlib logging` (`ProcessorFormatter`) emitting `stdout`-only JSON in staging/prod (`console` in dev), `contextvars` binding (`trace_id`, `span_id`, `tenant_id`), static dotted event names, and third-party logger clamping (ADR-0011). |
+| core/observability/redaction.py | RedactionProcessor, redact_payload(), sanitize_exception() | Shared fail-closed C2/C3 redaction engine for Application Logs, OTel spans, and Langfuse traces: bounded recursive key-denylisting, linear-time secret/URL/PII scrubbing, `show_locals=False` exception sanitization, `[REDACTION_ERROR]` fallback, and `LOG_REDACTION_STRICT` CI enforcement (`mypy --strict`, 100% branch coverage; ADR-0011). |
+| core/observability/tracing.py | TraceContext, propagate_celery_headers(), create_outbox_span_links() | Mints/validates canonical W3C 32-hex `trace_id`/`span_id`, passes `trace_id` deterministically to OTel and Langfuse, handles Celery header and `transactional_outbox.trace_id` propagation, and enforces async bounded-queue fail-open telemetry export with fail-closed span drop on redaction error (ADR-0011). |
+| core/observability/audit.py | SecurityAuditWriter.record(ctx, action, ...) | Enforces fail-closed, tenant-RLS-scoped writes into `security_audit_logs` (same ACID transaction for mutations, committed before response release on reads; `mypy --strict`, 100% branch coverage; ADR-0011). |
 | core/cache/cache_manager.py | AgentCacheManager | Manages get_corpus_epoch, bump_corpus_epoch, @cached_tool decorator (Layer 2), and get/set_semantic_response with _extract_strict_tokens collision guardrails (Layer 4). |
 | core/retrievers/duckdb_sandbox.py | execute_duckdb_secure(ctx, table_map, raw_sql) | Validates single SELECT via sqlglot, checks PostgreSQL ACLs, materializes 60s presigned Parquet URLs into memory-capped TEMP TABLEs (`temp_directory=''`, failing with 422 on overflow), runs SET enable_external_access = false, and returns bounded Markdown rows (ADR-0010). |
 | core/retrievers/neo4j_acl.py | Neo4jACLRetriever.traverse(ctx, seed_keys) | Executes path-wide principal-filtered explicit-deny Cypher queries (`ANY(p IN rel.allowed_principals ...) AND NONE(p IN rel.denied_principals ...)`), returning authorized triples and passage bbox metadata. |
@@ -79,7 +85,8 @@ the six pinned model roles required by [ADR-0005](adr/0005-model-pinning-and-pro
 | Chart captioning | `VLM_MODEL` | Dated snapshot |
 | Cross-encoder reranker | `RERANKER_MODEL` | Self-hosted weights plus digest |
 
-Also required and omitted from the v1.0 table: `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`,
+Also required and omitted from the v1.0 table: `LOG_LEVEL`, `LOG_FORMAT`, `LOG_TRUST_TRACEPARENT`,
+`LOG_REDACTION_STRICT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`,
 `LLM_ZERO_DATA_RETENTION`, `TENANT_TPM_LIMIT`, `TENANT_RPM_LIMIT`, `AGENT_MAX_TOOL_CALLS`,
 `CELERY_BROKER_URL`, `QUEUE_HEAVY_CONCURRENCY`, `QUEUE_FAST_CONCURRENCY`, `DUCKDB_ROW_LIMIT`,
 `SANDBOX_MICROVM_PROVIDER`, `DUCKDB_MEMORY_LIMIT_MB`, `DUCKDB_MAX_TABLE_BYTES`, `PII_VAULT_ENABLED`, `CLAMAV_HOST`, `JWT_JWKS_URL`,

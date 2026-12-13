@@ -1,6 +1,6 @@
 # Requirements Traceability Matrix
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13
 
 ISO/IEC/IEEE 29148 §8.3 requires a traceability matrix from stakeholder need to verification.
 This page is that matrix for AegisGraph. **A requirement with no test row is not done; a test
@@ -57,6 +57,7 @@ Every binding decision must trace to at least one requirement, and vice versa.
 | [0008](adr/0008-acl-projection-and-pii-vault.md) | Principal graph ACL projection + HMAC PII vault | FR-08, NFR-03, NFR-06 |
 | [0009](adr/0009-citation-locking-and-erasure-lifecycle.md) | SQL/table citation FK lock + two-tier delete/erasure | FR-02, FR-05, NFR-06 |
 | [0010](adr/0010-python-sandbox-and-duckdb-isolation.md) | DuckDB TEMP TABLE isolation + Python v1 deferral | FR-04, NFR-03 |
+| [0011](adr/0011-observability-logging-and-trace-correlation.md) | Structured application logging, W3C `trace_id`, fail-closed redaction & audit | FR-08, NFR-04, NFR-06, NFR-08 |
 
 ---
 

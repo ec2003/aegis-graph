@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-API-005 (5 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-API-005 (5 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -29,6 +29,7 @@ is a tracked gap ([README.md](README.md) §6).
   [Database Design.md](Database%20Design.md) ([ADR-0003](adr/0003-schema-of-record.md)).
   `thread_id` is a LangGraph checkpoint concept and is a 1:1 alias of `session_id`; both are
   accepted on query paths, and `session_id` is what appears in responses.
+* **Trace correlation:** every response carries `X-Trace-Id` (canonical 32-hex W3C Trace Context `trace_id`) and `traceparent`. `rag-api` mints a fresh `trace_id` at the API edge and ignores untrusted client-supplied `traceparent` headers unless `LOG_TRUST_TRACEPARENT=true` behind a trusted ingress ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)).
 * **Rate limits:** every response carries `RateLimit-Limit`, `RateLimit-Remaining`,
   `RateLimit-Reset`; exceeding a tenant TPM/RPM budget returns `429` with `Retry-After`.
 
@@ -211,7 +212,7 @@ data: {
 }
 
 event: done
-data: {"trace_id":"lf_trace_8841a9","total_ms":3620,"tokens_used":4180}
+data: {"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","total_ms":3620,"tokens_used":4180}
 ```
 
 **SSE rules**
@@ -252,7 +253,7 @@ emitted `{"error":{"code","message",…}}`, which is not that format. The requir
   "status": 422,
   "detail": "The generated statement attempted DDL and was rejected before execution.",
   "instance": "/v1/chat/sessions/8f2c/query",
-  "trace_id": "lf_trace_8841a9",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
   "code": "SQL_POLICY_VIOLATION",
   "retryable": false
 }
@@ -265,7 +266,7 @@ emitted `{"error":{"code","message",…}}`, which is not that format. The requir
 | `status` | yes | Mirrors the HTTP status code |
 | `detail` | yes | Instance-specific explanation, safe to show a user — never a stack trace |
 | `instance` | yes | The request path (plus query if needed) |
-| `trace_id` | yes | Langfuse trace id, for support escalation |
+| `trace_id` | yes | Canonical W3C 32-hex `trace_id` shared across HTTP, Application Logs, `security_audit_logs`, OTel, and Langfuse ([ADR-0011](adr/0011-observability-logging-and-trace-correlation.md)) |
 | `code` | yes | Machine-readable enum, see §5.6 |
 | `retryable` | yes | Whether the client may safely retry the identical request |
 | `errors[]` | optional | Field-level validation problems: `{ "pointer": "/document_ids/0", "detail": "..." }` |

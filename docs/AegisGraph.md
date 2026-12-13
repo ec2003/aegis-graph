@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -78,6 +78,7 @@ permitted to contradict these.**
 | How do explicit-deny ACLs project to Neo4j, and how does the PII vault avoid breaking ER/retrieval? | [ADR-0008](adr/0008-acl-projection-and-pii-vault.md): `allowed_principals` + `denied_principals` in Neo4j; keyed `HMAC-SHA256` tokens backed by `pii_vault_mappings` |
 | How are SQL/graph citations FK-locked, and how do anti-DDoS delete retention and GDPR erasure coexist? | [ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md): global `evidence_id` UUIDs + `claim_citations` FK to chunk/table; 30-day soft-delete grace vs in-place GDPR tombstoning |
 | How does DuckDB disable external access over presigned Parquet, and is in-process Python permitted? | [ADR-0010](adr/0010-python-sandbox-and-duckdb-isolation.md): bounded `TEMP TABLE` materialization before `enable_external_access=false`; DuckDB-only v1 (no in-process Python) |
+| How are application logs, `trace_id` correlation, C2/C3 redaction, and audit/telemetry failure modes structured? | [ADR-0011](adr/0011-observability-logging-and-trace-correlation.md): 4 observability planes; canonical W3C 32-hex `trace_id`; `structlog` `stdout` JSON + shared fail-closed redaction; fail-closed audit vs. fail-open telemetry export |
 
 ## 4. What "done" means
 
