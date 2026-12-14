@@ -1,6 +1,6 @@
 # AegisGraph Documentation Index
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-14
 
 This directory is the **single entry point** to the AegisGraph documentation suite. Read this
 page first. It tells you what each document owns, in what order to read them, and the rules
@@ -62,8 +62,8 @@ every other document links to it.**
 | Request/response payloads, SSE event names, error codes | [API Documentation.md](API%20Documentation.md) |
 | Env var names and defaults | [Source Code Documentation.md](Source%20Code%20Documentation.md) §6.3 + [.env.example](../.env.example) |
 | Infrastructure sizing, network zones, model pins, RPO/RTO | [SyRS.md](SyRS.md) |
-| Numeric thresholds and release gates | [SRS.md](SRS.md) §1.3 |
-| Work scope and acceptance | [WBS.md](WBS.md) |
+| Numeric thresholds, release gates, and system acceptance criteria (`AC-FR-*`) | [SRS.md](SRS.md) §4 & §7.2 |
+| Work scope and deliverable-level acceptance | [WBS.md](WBS.md) |
 | The *why* behind a binding technical choice | [adr/](adr/README.md) |
 
 > **Rule:** never restate a fact owned by another document. Link to it. If you need a
