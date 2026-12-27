@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-13
 - **Deciders:** Platform Engineering, Security, SRE
-- **Affects:** [GLOSSARY.md](../GLOSSARY.md), [API Documentation.md](../API%20Documentation.md), [Database Design.md](../Database%20Design.md), [DATA-PRIVACY.md](../DATA-PRIVACY.md), [Source Code Documentation.md](../Source%20Code%20Documentation.md), [TDD.md](../TDD.md), [TESTING.md](../TESTING.md), [TRACEABILITY.md](../TRACEABILITY.md), [AegisGraph.md](../AegisGraph.md), [.env.example](../../.env.example), [AGENTS.md](../../AGENTS.md)
+- **Affects:** [GLOSSARY.md](../GLOSSARY.md), [API Documentation.md](../API%20Documentation.md), [Database Design.md](../Database%20Design.md), [DATA-PRIVACY.md](../DATA-PRIVACY.md), [Source Code Documentation.md](../Source%20Code%20Documentation.md), [TDD.md](../TDD.md), [TESTING.md](../TESTING.md), [TRACEABILITY.md](../TRACEABILITY.md), [WBS.md](../WBS.md), [AegisGraph.md](../AegisGraph.md), [.env.example](../../.env.example), [AGENTS.md](../../AGENTS.md)
 
 ## Context
 

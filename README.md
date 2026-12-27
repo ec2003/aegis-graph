@@ -114,12 +114,12 @@ created. That gap is deliberate and tracked in the roadmap below.
 | Phase | State | Evidence |
 | :--- | :--- | :--- |
 | Design baseline v1.0 | **Done** | This documentation suite |
-| Scaffolding: target layout, CI, containers, local compose | Not started | [WBS 1.2](docs/WBS.md) |
-| Vertical slice: ingest → index → single-hop answer with citations | Not started | [WBS Sprint 1–2](docs/WBS.md) |
-| Multi-hop planner/verifier + SQL sandbox | Not started | [WBS Sprint 3](docs/WBS.md) |
-| NLI audit, symbolic guardrails, eval gate in CI | Not started | [WBS Sprint 4](docs/WBS.md) |
-| Verification UI + admin console | Not started | [WBS Sprint 5](docs/WBS.md) |
-| Security hardening, canary, HITL flywheel | Not started | [WBS Sprint 6](docs/WBS.md) |
+| Scaffolding: target layout, CI, containers, local compose & DoR contracts | Not started | [WBS Sprint 0 (`1.2.5`, `1.2.6`)](docs/WBS.md) |
+| Vertical slice: auth/ingest → quarantine/PII vault → hybrid index → single-hop Q&A + baseline evals | Not started | [WBS Sprints 1–3](docs/WBS.md) |
+| Multi-hop planner/verifier, DuckDB SQL sandbox & runtime caching | Not started | [WBS Sprint 4](docs/WBS.md) |
+| Citation lock, NLI audit, Tier-3 Ragas CI gate & Verification UI | Not started | [WBS Sprint 5](docs/WBS.md) |
+| Admin console UI, load benchmarks & pre-release security red-teaming | Not started | [WBS Sprint 6](docs/WBS.md) |
+| Compliance/DR drills, red-team remediation, canary rollout & sign-off | Not started | [WBS Sprint 7](docs/WBS.md) |
 
 Known documentation gaps — no tutorial, no `openapi.yaml`, no UI specification, no
 eval-dataset schema — are listed in

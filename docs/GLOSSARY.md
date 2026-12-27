@@ -1,6 +1,6 @@
 # Glossary & Ubiquitous Language
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-13
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-14
 
 Every domain term used normatively by the suite, defined once. If a document needs a term
 that is not here, add it here first. See [README.md](README.md) for the index.
@@ -25,8 +25,9 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | Term | Definition |
 | :--- | :--- |
 | **FR / NFR** | Functional requirement / non-functional requirement. Numbered `FR-01`, `NFR-01` in [SRS.md](SRS.md). |
-| **Acceptance criterion** | A testable condition that proves a requirement is met. Owned by [SRS.md](SRS.md) §1.2. |
-| **Degradation tier** | The quality level a response was produced at after a fallback fired. Enum owned by [TDD.md](TDD.md) §4.3: `none` → `hybrid` → `vector_bm25` → `bm25`. |
+| **NR / UI** | Negative requirement (`NR-01`–`NR-05`, explicit prohibited behaviours) / user interface requirement (`UI-01`–`UI-06`, verification UI contracts). Owned by [SRS.md](SRS.md) §3 and §5.1. |
+| **Acceptance criterion** | A testable condition that proves a requirement or deliverable is met. System-level `AC-FR-*` criteria are owned by [SRS.md](SRS.md) §7.2; work-package deliverable acceptance is owned by [WBS.md](WBS.md). |
+| **Degradation tier** | The quality level a response was produced at after a fallback on the **degradation ladder** fired. Enum owned by [TDD.md](TDD.md) §4.3: `none` → `hybrid` → `vector_bm25` → `bm25`. |
 | **Release gate** | A CI threshold that blocks merge. Thresholds owned by [SRS.md](SRS.md) NFR-02. |
 
 ## 3. Ingestion & data
@@ -36,8 +37,8 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Corpus epoch** | A per-tenant monotonic integer in Redis, incremented atomically on every mutation that invalidates cache. Any cache key containing the epoch is implicitly invalidated in O(1) on bump. |
 | **Write-then-retract** | The safe update order: fully index the new version, *then* remove the old version's references. Prevents a window where the document is unanswerable. |
 | **Reference-counted delete** | A graph node is deleted only when its `source_version_ids` array becomes empty; several documents or versions may share an entity. |
-| **Soft-delete grace** | Standard document deletion removes user access, clears Neo4j projections, and bumps `corpus_epoch` immediately while retaining S3 objects and `artifact_cache` for 30 days so byte-identical re-uploads restore without re-parsing (mitigating delete-and-reupload DDoS). |
-| **Tombstone erasure** | Formal single-document GDPR erasure that purges S3, Neo4j, and `pii_vault_mappings` while scrubbing chunk/quote text to `[ERASED]` in place so 7-year citation audit lineage remains intact. |
+| **Soft-delete grace** | Standard document deletion removes user access, clears Neo4j projections, and bumps `corpus_epoch` immediately while retaining S3 objects and `artifact_cache` for 30 days so byte-identical re-uploads restore without re-parsing (mitigating delete-and-reupload DDoS). **(ADR)** |
+| **Tombstone erasure** | Formal single-document GDPR erasure that purges S3, Neo4j, and `pii_vault_mappings` while scrubbing chunk/quote text to `[ERASED]` in place so 7-year citation audit lineage remains intact. **(ADR)** |
 | **Quarantine (`quarantined`)** | The pre-parse gate (magic-byte check, ZIP/XML decompression-ratio ceiling, ClamAV scan). `quarantined` denotes a file **rejected** by security checks; `quarantine_passed` denotes clearance for parsing. |
 | **Entity relation** | A canonical bi-temporal subject–predicate–object triple stored in PostgreSQL and projected to Neo4j `:RELATES_TO`. |
 | **Artifact cache (Layer 1)** | Content-addressed storage of expensive parse artifacts, keyed `sha256(content + model_version)`. Lets a re-ingest skip Docling/VLM work. |
@@ -49,7 +50,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Entity resolution (ER)** | Deciding that "Apex Logistics", "Apex Logistics Inc." and "APEX LOGISTICS, LLC" are one entity. Two-stage: blocking, then merge/adjudicate. |
 | **Ontology** | The controlled vocabulary of entity types and relationship types. Versioned by `ONTOLOGY_VERSION`; a bump triggers backfill. |
 | **Parquet** | Columnar file format. Extracted tables are exported to S3 as Parquet so DuckDB can aggregate them exactly instead of estimating from text. |
-| **Outbox (transactional outbox)** | A table written in the *same* ACID transaction as the state change; a relay drains it to Neo4j/Redis. Guarantees the graph never diverges from Postgres. |
+| **Outbox (transactional outbox)** | A table written in the *same* ACID transaction as the state change; a relay drains it to Neo4j/Redis. Guarantees the graph never diverges from Postgres. **(ADR)** |
 | **Reconciler** | A nightly job that compares Postgres manifests against Neo4j and S3 and repairs orphans left by partial failures. |
 
 ## 4. Retrieval & agent
@@ -81,6 +82,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **KV prefix caching** | Reusing the model's attention cache for a stable prompt prefix (system rules, tool schemas, ontology) across agent iterations. |
 | **Matryoshka embeddings** | Embeddings whose first *n* dimensions are themselves a valid lower-dimensional embedding, enabling cheaper coarse search. |
 | **Denial of wallet** | An attack or bug that burns LLM spend. Mitigated by hard `max_iterations` / `max_total_tokens` / `max_tool_calls` ceilings. |
+| **LLMGateway** | The sole internal interface for external LLM, VLM, embedding, and reranker calls, enforcing immutable pinned model roles, ZDR headers, PII masking, rate limits, and spend accounting. **(ADR)** |
 
 ## 5. Security & compliance
 
@@ -96,7 +98,7 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Crypto-shredding** | Destroying the encryption key to render ciphertext unrecoverable — erasure without touching every backup. |
 | **ZDR** | Zero Data Retention. A provider setting/header asserting the prompt is not stored or trained on. |
 | **SSRF** | Server-Side Request Forgery. Mitigated by egress allowlisting and DuckDB `enable_external_access = false`. |
-| **PII vault** | Presidio masks PII locally into deterministic per-tenant `HMAC-SHA256` tokens (`<TYPE-hash8>`) and stores the KMS-encrypted mapping per tenant in PostgreSQL, so raw PII never leaves the trust boundary. |
+| **PII vault** | Presidio masks PII locally into deterministic per-tenant `HMAC-SHA256` tokens (`<TYPE-hash8>`) and stores the KMS-encrypted mapping per tenant in PostgreSQL, so raw PII never leaves the trust boundary. **(ADR)** |
 
 ## 6. Operations
 
