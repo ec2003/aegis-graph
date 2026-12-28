@@ -1,6 +1,6 @@
 # 0008. Principal-based graph ACL projection and HMAC PII vault
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0012](0012-identity-authentication-and-access-control.md) and [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — adds `tenant:<tenant_id>:all_users`, per-document `:RELATES_TO` edges, and BM25-safe `PII_<TYPE>_<hash8>` tokens)
 - **Date:** 2026-12-09
 - **Deciders:** Platform Engineering, Security
 - **Affects:** [ADR-0003](0003-schema-of-record.md), [Database Design.md](../Database%20Design.md), [TDD.md](../TDD.md), [THREAT-MODEL.md](../THREAT-MODEL.md), [DATA-PRIVACY.md](../DATA-PRIVACY.md), [SECURITY.md](../../SECURITY.md)

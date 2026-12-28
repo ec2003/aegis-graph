@@ -1,6 +1,6 @@
 # 0002. Celery + Redis queues with a Postgres transactional outbox
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — handler-side Redis carve-out for `REDIS_AUTH_URL` revocation/lockout/OIDC state & SSE streams, plus `ACL_CHANGED` outbox event)
 - **Date:** 2026-12-07
 - **Deciders:** Platform Engineering
 - **Affects:** [SyRS.md](../SyRS.md), [Source Code Documentation.md](../Source%20Code%20Documentation.md), [Database Design.md](../Database%20Design.md), [TDD.md](../TDD.md)
@@ -24,7 +24,7 @@ being conflated.
    (quarantine, outbox relay, reconciler, cache warming). Workers use warm shutdown
    (`acks_late=true`, `task_reject_on_worker_lost=true`).
 2. **Cross-store consistency is not a queue concern.** Any mutation of the document model
-   writes `transactional_outbox` in the *same* ACID transaction as the `documents` /
+   writes `transactional_outbox` in the _same_ ACID transaction as the `documents` /
    `document_versions` row. A relay drains the outbox to Neo4j and Redis and increments
    `corpus_epoch` exactly once per batch.
 3. Procrastinate and Hatchet are **rejected for v1**, not deferred with an owner. Revisit only
@@ -36,11 +36,11 @@ being conflated.
   rebuilt from Postgres; no distributed transaction anywhere.
 - **Harder:** two moving parts (broker + relay). The relay must be idempotent — every event
   carries an `event_id` and Neo4j upserts are `MERGE`-based.
-- **Forbidden:** writing to Neo4j or Redis from inside a request handler; enqueuing work
+- **Forbidden:** writing to Neo4j or Cache Redis (`corpus_epoch`/caches) from inside a request handler (auth revocation/lockout on `REDIS_AUTH_URL` and SSE resume streams are explicitly carved out by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md)); enqueuing work
   before the transaction commits.
 - **Verified by:** Tier-2 integration test that kills the relay mid-batch and asserts the
   reconciler repairs the graph; event-type coverage test for
-  `DOC_INDEXED` / `DOC_SUPERSEDED` / `DOC_DELETED`.
+  `DOC_INDEXED` / `DOC_SUPERSEDED` / `DOC_DELETED` / `ACL_CHANGED`.
 
 ## Alternatives considered
 

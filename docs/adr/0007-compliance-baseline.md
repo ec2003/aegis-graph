@@ -1,6 +1,6 @@
 # 0007. Compliance baseline: GDPR and SOC 2 at v1, HIPAA and air-gap as tenant profiles
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0009](0009-citation-locking-and-erasure-lifecycle.md) and [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — single-document erasure uses in-place tombstoning + ref-counted vault/cache purge; WORM audit uses a dedicated platform KMS key)
 - **Date:** 2026-12-07
 - **Deciders:** Security, Legal, Platform Engineering
 - **Affects:** [SRS.md](../SRS.md) NFR-06, [DATA-PRIVACY.md](../DATA-PRIVACY.md), [THREAT-MODEL.md](../THREAT-MODEL.md), [SECURITY.md](../../SECURITY.md)
@@ -31,8 +31,7 @@ architecture (BAA-scoped subprocessors, no external LLM egress at all).
 
 ## Consequences
 
-- **Easier:** the erasure story is already cryptographic per tenant, so DSAR and
-  "right to erasure" reduce to key destruction plus row deletion.
+- **Easier:** tenant-wide erasure is cryptographic per tenant (row deletion plus tenant KMS key destruction), while single-document erasure uses in-place tombstoning plus reference-counted vault/cache purge ([ADR-0009](0009-citation-locking-and-erasure-lifecycle.md), [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md)).
 - **Harder:** HIPAA tenants cannot use a provider without a BAA, which constrains
   [ADR-0005](0005-model-pinning-and-provider-policy.md) at deploy time.
 - **Forbidden:** claiming HIPAA or air-gap support for a tenant that has not been provisioned

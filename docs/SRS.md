@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRS-001 (1 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-09 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRS-001 (1 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-27 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -22,8 +22,10 @@ that is [TDD.md](TDD.md) — nor where it runs — that is [SyRS.md](SyRS.md).
 **In scope.** Multi-format document ingestion with quarantine; hybrid retrieval across text,
 entities and tabular data; adaptive routing between a fast single-hop path and a bounded
 multi-hop planner; sandboxed SQL over extracted tables; claim-level citations verified by
-entailment; structured abstention; 4-layer caching with O(1) invalidation; multi-tenant isolation
-enforced before retrieval; evaluation gates in CI; canary release.
+entailment; structured abstention; 4-layer caching with O(1) invalidation; hybrid local/OIDC
+authentication, invite-only registration, canonical Tenant Roles, Document Ownership, and 3-tier
+accessibility governance (`FR-09`); multi-tenant isolation enforced before retrieval; evaluation
+gates in CI; canary release.
 
 **Out of scope for v1.** Self-service SaaS control plane; model training or fine-tuning on tenant
 data; non-document sources (tickets, chat, live databases); cross-region active-active failover;
@@ -44,7 +46,7 @@ mobile clients; document authoring or collaborative editing. Rationale in
 | Reference | Version / pin | Used for |
 | :--- | :--- | :--- |
 | ISO/IEC/IEEE 29148 | 2018 | This document's structure |
-| [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) | — | API problem-details envelope ([API Documentation.md](API%20Documentation.md) §5.4) |
+| [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) | — | API problem-details envelope ([API Documentation.md](API%20Documentation.md) §5.5) |
 | [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) | — | HTTP semantics and idempotency |
 | Ragas | pinned judge + library | NFR-02 metrics ([TESTING.md](TESTING.md)) |
 | DeBERTa-v3-large-mnli-fever-anli | pinned weights + digest | NLI audit (FR-05) |
@@ -78,15 +80,10 @@ Word documents, spreadsheets, slide decks, CSVs and embedded charts/images) and 
 multi-hop analytical questions across unstructured text, relational entities and tabular figures —
 with sentence-level, verifiable provenance and zero cross-tenant leakage.
 
-* **Business Analyst (end user):** uploads project folders (20 to 50+ files), conducts multi-turn
-  Q&A, inspects streaming agent reasoning steps, and clicks inline citations to verify exact PDF
-  bounding boxes, SQL tables and graph paths.
-* **Tenant Administrator:** manages access-control policies, reviews borderline entity-resolution
-  merges in the HITL queue, maintains domain synonym glossaries, and triggers document deletions
-  or compliance purges.
-* **Platform / AI Engineer:** manages prompt versions in Langfuse, monitors Ragas and NLI
-  faithfulness telemetry, runs CI/CD regression gates, and oversees canary deployments and
-  embedding migrations.
+* **Viewer (read-only end user, `viewer` role):** queries permitted documents, inspects streaming agent reasoning steps, verifies inline citations, and submits feedback without uploading or mutating documents.
+* **Business Analyst (end user, `analyst` role):** uploads project folders (20 to 50+ files), manages accessibility, sharing, revisions, and deletion on owned documents, conducts multi-turn Q&A, inspects streaming agent reasoning steps, and clicks inline citations to verify exact PDF bounding boxes, SQL tables and graph paths.
+* **Tenant Administrator (`tenant_admin` role):** strictly tenant-scoped administrator who invites and manages users, canonical roles, and ACL groups, manages document metadata, ownership transfers, and audited ACLs (without silent read bypass on `private`/`restricted` documents), configures tenant auth/OIDC settings, reviews borderline entity-resolution merges in the HITL queue, maintains domain synonym glossaries, inspects tenant audit logs, and triggers document deletions or compliance purges.
+* **Platform / AI Engineer:** operates cluster infrastructure and out-of-band operator CLI (`aegis-admin`) tenant/admin provisioning, manages prompt versions in Langfuse, monitors Ragas and NLI faithfulness telemetry, runs CI/CD regression gates, and oversees canary deployments and embedding migrations.
 
 ### 2.2 Functional overview
 
@@ -100,6 +97,7 @@ with sentence-level, verifiable provenance and zero cross-tenant leakage.
 | FR-06 | Multi-turn memory and SSE streaming | Must |
 | FR-07 | 4-layer caching with O(1) invalidation | Must |
 | FR-08 | Zero-trust isolation, privacy and governance | Must |
+| FR-09 | Identity, hybrid authentication, roles & document ownership governance | Must |
 
 ### 2.3 Constraints, assumptions and dependencies
 
@@ -108,8 +106,7 @@ with sentence-level, verifiable provenance and zero cross-tenant leakage.
 1. Tenants supply documents in supported formats and accept that scanned pages require OCR.
 2. An external LLM/VLM provider is reachable through the gateway; air-gapped deployments
    substitute self-hosted weights ([ADR-0007](adr/0007-compliance-baseline.md)).
-3. Users authenticate through an OIDC-compatible IdP issuing JWTs with `sub`, `tenant_id` and
-   `roles` claims.
+3. Users authenticate via AegisGraph's built-in first-party authentication (`local_only` / `hybrid`) or an optional per-tenant OIDC-compatible IdP (`hybrid` / `oidc_only`) exchanged at callback for AegisGraph-minted asymmetric JWTs inside operator-provisioned tenants ([ADR-0012](adr/0012-identity-authentication-and-access-control.md), [ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md)).
 4. The deployment is a single Kubernetes cluster sized per [SyRS.md](SyRS.md) §2.1, serving at
    most 50 tenants and 50 concurrent sessions ([ADR-0006](adr/0006-deployment-baseline.md)).
 5. Documents are largely English-language; multilingual retrieval is not a v1 requirement.
@@ -122,8 +119,10 @@ with sentence-level, verifiable provenance and zero cross-tenant leakage.
 3. No external URL or image link may be emitted in an answer — that is an exfiltration channel.
 4. Hard spend ceilings (NFR-05) may not be raised per tenant without an ADR.
 
-**Dependencies:** PostgreSQL 16, Neo4j 5.20, Redis Stack/Valkey, S3/MinIO, an OIDC IdP, an
-LLM/VLM provider (or self-hosted equivalents), Langfuse.
+**Dependencies:** PostgreSQL 16, Neo4j 5.20, Redis Stack/Valkey (Cache + Auth State), S3/MinIO,
+ClamAV, `rag-ml-inference` (DeBERTa NLI, `bge-reranker-v2-m3`, Presidio NER), an LLM/VLM
+provider (or self-hosted equivalents), Langfuse / OTLP, a transactional email/SMTP relay (dev
+stub supported), and an optional per-tenant OIDC IdP (`hybrid` / `oidc_only`).
 
 ### 2.4 Operational environment
 
@@ -148,16 +147,18 @@ methods are in §7 — a requirement without a passing criterion is not met.
 | **FR-06** | Multi-turn memory & SSE streaming | The system **shall** persist thread state, resolve ambiguous pronouns from recent turns, compress context above 75% of budget without splitting a tool-call pair, and stream step-status events over SSE with resume support. |
 | **FR-07** | 4-layer caching & invalidation | The system **shall** implement content-addressed ingestion caching, deterministic tool micro-caching, KV-prefix-ordered prompts, and ACL-partitioned semantic response caching with numeric/entity collision guardrails — all invalidated in O(1) via a per-tenant monotonic `corpus_epoch`. |
 | **FR-08** | Zero-trust security, privacy & governance | The system **shall** enforce pre-retrieval ACLs across PostgreSQL (RLS), Neo4j (path-wide checks) and DuckDB; wrap retrieved data in randomized spotlighting tags; mask PII locally before any external model call; write immutable security audit records; and support HITL entity curation. |
+| **FR-09** | Identity, authentication, roles & document ownership | The system **shall** support per-tenant hybrid authentication (`local_only`, `hybrid`, `oidc_only`) with Argon2id password hashing, anti-enumeration lockout, single-use password reset, asymmetric 15-minute access JWTs, rotating hashed refresh tokens with family-wide reuse detection, and immediate fail-closed Redis logout/revocation; enforce invite-only user registration and out-of-band operator CLI bootstrap of the initial `tenant_admin`; enforce three canonical Tenant Roles (`tenant_admin`, `analyst`, `viewer`) with last-admin protection plus tenant-managed ACL Groups; and bind every document to an immutable creator, a transferable Document Owner, and a 3-tier accessibility mode (`private`, `restricted`, `tenant`) where explicit-deny unconditionally wins and `tenant_admin` has no silent read bypass ([ADR-0012](adr/0012-identity-authentication-and-access-control.md)). |
 
-**Explicit negative requirements** (what the system shall *not* do — these are testable too):
+**Explicit negative requirements** (what the system shall _not_ do — these are testable too):
 
 | ID | Requirement |
 | :--- | :--- |
 | NR-01 | The system **shall not** emit an external URL or Markdown image link in any answer. |
 | NR-02 | The system **shall not** execute a generated SQL statement that is not a single `SELECT`. |
 | NR-03 | The system **shall not** include `tenant_id` or `roles` in any LLM tool schema or prompt body. |
-| NR-04 | The system **shall not** serve a cached answer whose key predates the current `corpus_epoch`. |
-| NR-05 | The system **shall not** return a claim whose cited `chunk_id` does not exist in the retrieved authorized set. |
+| NR-04 | The system **shall not** serve a cached answer whose key predates the current `corpus_epoch` or belongs to a different principal scope. |
+| NR-05 | The system **shall not** return a claim whose cited `evidence_id` (`chunk_id` or `table_id`) does not exist in the retrieved authorized set. |
+| NR-06 | The system **shall not** store or log plaintext passwords or refresh/invite/reset tokens, allow cross-tenant authentication or `BYPASSRLS` in `rag-api`, or grant a `tenant_admin` silent read access to `private`/`restricted` documents without an explicit audited ACL grant. |
 
 ---
 
@@ -168,15 +169,15 @@ methods are in §7 — a requirement without a passing criterion is not met.
 | **NFR-01** | Query latency | Semantic cache hit < 100 ms; first SSE status event < 400 ms; fast-path P95 < 2.0 s; multi-hop P95 < 8.0 s. |
 | **NFR-02** | Retrieval & grounding quality | CI merge gates: Ragas faithfulness ≥ 0.90, citation_precision ≥ 0.92, factual_correctness ≥ 0.80, multi_hop_recall ≥ 0.85. Live canary `nli_pass_rate` ≥ 0.88, with automatic rollback on a drop > 3%. |
 | **NFR-03** | Security & isolation | Zero cross-tenant reads across all stores; DuckDB `statement_timeout = 5s`, memory cap (`DUCKDB_MEMORY_LIMIT_MB`), `temp_directory=''`, and `enable_external_access = false`; if Python microVM execution is enabled post-v1, `--network=none`, `--cap-drop=ALL`. |
-| **NFR-04** | Resilience & degradation | 99.9% API availability; automatic degradation ladder (Hybrid Graph+Vector+SQL → Vector+BM25 → BM25); per-tenant worker bulkheads preventing batch starvation. |
-| **NFR-05** | FinOps & budget controls | Hard agent ceilings (`max_iterations = 3`, `max_total_tokens = 32,000`, `max_tool_calls = 10`); per-tenant TPM/RPM limits; Matryoshka embeddings (512 → 1,024 dims). |
-| **NFR-06** | Compliance & erasure | Per-tenant KMS key enabling cryptographic erasure; ZDR headers on every external provider call; automated PII scrubbing on traces. |
-| **NFR-07** | Accessibility | The verification UI meets WCAG 2.1 AA: keyboard-navigable citations, focus-visible highlight regions, and a text alternative for every bbox highlight. |
+| **NFR-04** | Resilience & degradation | 99.9% API availability; automatic degradation ladder (`none` → `vector_bm25` on Cypher/PPR timeout → `bm25` on Neo4j outage); per-tenant worker bulkheads preventing batch starvation. |
+| **NFR-05** | FinOps & budget controls | Hard agent ceilings (`max_iterations = 3`, `max_total_tokens = 32,000`, `max_tool_calls = 10`); per-tenant TPM/RPM limits; Matryoshka embeddings truncated to 1,024 dims ([ADR-0005](adr/0005-model-pinning-and-provider-policy.md)). |
+| **NFR-06** | Compliance & erasure | Per-tenant KMS key enabling cryptographic erasure (separate platform `AUDIT_KMS_KEY_ID` for WORM audit); ZDR headers on every external provider call; automated PII scrubbing on logs/traces/evals and Presidio vaulting for HIPAA/PII-vault tenants. |
+| **NFR-07** | Accessibility | The verification and admin SPAs meet WCAG 2.1 AA: keyboard-navigable citations, focus-visible highlight regions, and a text alternative for every bbox highlight ([ADR-0014](adr/0014-frontend-spa-architecture.md)). |
 | **NFR-08** | Operability | Every failure mode in [OPERATIONS.md](OPERATIONS.md) §6 is detectable from a metric or alert; the reconciler reports zero drift at steady state. |
 
-**Measurement.** NFR-01, NFR-02 and NFR-05 are asserted in CI per [TESTING.md](TESTING.md);
-NFR-03 and NFR-06 are asserted by the Tier-2 security suite; NFR-04 and NFR-08 are operational
-SLOs reviewed monthly. See [TRACEABILITY.md](TRACEABILITY.md) §2.
+**Measurement.** NFR-01, NFR-02, NFR-05 and NFR-07 are asserted in CI/UI E2E per
+[TESTING.md](TESTING.md); NFR-03 and NFR-06 are asserted by the Tier-1/Tier-2 security suites;
+NFR-04 and NFR-08 are operational SLOs reviewed monthly. See [TRACEABILITY.md](TRACEABILITY.md) §2.
 
 ---
 
@@ -207,13 +208,18 @@ None beyond standard server hardware. GPU is optional for the worker tier
 
 | Interface | Direction | Contract |
 | :--- | :--- | :--- |
-| OIDC identity provider | inbound | JWT with `sub`, `tenant_id`, `roles`; JWKS rotation supported |
+| Web Frontend (`web-spa`) | inbound | React 19 + TypeScript + Vite static SPA calling `/v1/*` with `HttpOnly` refresh cookies ([ADR-0014](adr/0014-frontend-spa-architecture.md)) |
+| Identity & OIDC authentication | inbound / outbound | Exchange-only AegisGraph asymmetric JWT issuance (`EdDSA`/`RS256`) + optional per-tenant OIDC IdP (`Authorization Code + PKCE`, SSRF-validated JWKS) |
+| Synchronous ML Inference (`rag-ml-inference`) | internal | Stateless internal RPC hosting DeBERTa NLI, `bge-reranker-v2-m3`, and Presidio NER ([ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md)) |
 | LLM / VLM provider | outbound | Through the internal gateway only; ZDR enforced; pinned model id |
-| S3 / MinIO | bidirectional | Presigned PUT for upload, presigned GET for Parquet, SSE-KMS |
-| PostgreSQL | internal | RLS-enforced app role, no `BYPASSRLS` |
-| Neo4j | internal | Least-privilege role; tenant-scoped node keys |
-| Redis | internal | Epoch counters and cache layers |
-| Langfuse | outbound | Redacted traces and prompt registry |
+| S3 / MinIO | bidirectional | Versioned presigned PUT (`Content-Length`-bounded) for upload, presigned GET for Parquet, SSE-KMS |
+| ClamAV | internal | Pre-parse malware scanning daemon |
+| DuckDB (in-process sandbox) | internal | `sqlglot` AST-validated single `SELECT`, `TEMP TABLE` memory cap, `enable_external_access=false` |
+| PostgreSQL | internal | `aegis_app` RLS-enforced non-owner role (no `BYPASSRLS`); `aegis_outbox_relay` restricted to outbox tables; `aegis_migrator`/`aegis_admin` out-of-band |
+| Neo4j | internal | Least-privilege role; tenant-scoped keys; per-document `:RELATES_TO` explicit-deny projection |
+| Redis Cache (`REDIS_URL`) & Redis Auth (`REDIS_AUTH_URL`) | internal | Split topology: ephemeral LRU caches/`corpus_epoch`/SSE/Celery vs persistent `noeviction` JWT revocation, lockout & OIDC PKCE state |
+| Transactional Email / SMTP Relay | outbound | Pluggable adapter (`core/notifications/email.py`) delivering single-use reset tokens and security notices |
+| Langfuse & OTLP Collector | outbound | Fail-open redacted C1 traces, W3C `trace_id` spans, and prompt registry |
 
 ### 5.4 Communications interfaces
 
@@ -257,9 +263,9 @@ currency render from the tenant locale, and every monetary figure carries its un
 
 | Method | Meaning | Applied to |
 | :--- | :--- | :--- |
-| **Test** | Executed automated assertion | FR-01 … FR-08, NFR-01 … NFR-06 |
+| **Test** | Executed automated assertion | FR-01 … FR-09, NR-01 … NR-06, NFR-01 … NFR-03, NFR-05 … NFR-07 |
 | **Demonstration** | Observed behaviour in a running system | UI-01 … UI-06, FR-05 verification UX |
-| **Inspection** | Review of an artifact against a named document | NFR-03 (RLS policies), NFR-06 (key policy), NR-03 |
+| **Inspection** | Review of an artifact against a named document | NFR-03 (RLS policies), NFR-06 (key policy), NR-03, NR-06 |
 | **Analysis** | Computed from measurements over a period | NFR-04 availability, NFR-08 operability |
 
 ### 7.2 Acceptance criteria
@@ -267,16 +273,23 @@ currency render from the tenant locale, and every monetary figure carries its un
 | ID | Acceptance criterion |
 | :--- | :--- |
 | **AC-FR-01** | A 50-file mixed-format batch (PDF, DOCX, XLSX, PPTX, CSV, PNG) ingests end to end; a file with a spoofed extension is rejected at quarantine; a zip bomb exceeding the ratio cap is rejected without decompression. |
-| **AC-FR-02** | Re-uploading byte-identical content creates no duplicate; uploading v2 keeps v1 answerable until v2 is fully indexed; soft-deleting v1 hides it immediately while a byte-identical re-upload within 30 days restores access without re-parsing; GDPR erasure tombstones content while preserving audit lineage. |
-| **AC-FR-03** | The router sends a single-fact question to the fast path and a cross-document comparison to the multi-hop path; the multi-hop path never exceeds `max_iterations`; a forced Neo4j timeout yields `degradation_tier = vector_bm25`, not an error. |
-| **AC-FR-04** | A `DROP TABLE`, `ATTACH`, second statement or `COPY` in generated SQL is rejected before execution; an unauthorized `table_id` cannot be mounted; a 10 s query is terminated at 5 s. |
+| **AC-FR-02** | Re-uploading byte-identical content creates no duplicate; uploading v2 keeps v1 answerable until v2 is fully indexed; soft-deleting v1 hides it immediately while an authorized byte-identical re-upload within 30 days restores access without re-parsing; GDPR erasure tombstones content while preserving audit lineage. |
+| **AC-FR-03** | The router sends a single-fact question to the fast path and a cross-document comparison to the multi-hop path; the multi-hop path never exceeds `max_iterations`; a forced Cypher/PPR timeout with healthy Neo4j vector index yields `degradation_tier = vector_bm25`, and an open Neo4j circuit breaker yields `degradation_tier = bm25`, not an error. |
+| **AC-FR-04** | A `DROP TABLE`, `ATTACH`, `WITH RECURSIVE`, `range()`, second statement, or `COPY` in generated SQL is rejected before execution; an unauthorized `table_id` cannot be mounted; a 10 s query is terminated at 5 s. |
 | **AC-FR-05** | Every emitted sentence has at least one valid `evidence_id`; an answer containing `![](http…)` has that element stripped; a question about absent facts returns an abstention listing those facts; a PDF citation resolves to a bbox on the correct page. |
-| **AC-FR-06** | A pronoun in turn 3 resolves against turn 2; context above 75% compresses without orphaning a tool-call pair; a dropped SSE connection resumes from `Last-Event-ID`. |
-| **AC-FR-07** | A repeated identical query hits Layer 4 in under 100 ms; any document mutation makes the prior key unresolvable; a near-identical query with different numbers does not return the cached answer. |
+| **AC-FR-06** | A pronoun in turn 3 resolves against turn 2; revoked prior-turn documents do not leak into subsequent turns; context above 75% compresses without orphaning a tool-call pair; a dropped SSE connection resumes from `Last-Event-ID`. |
+| **AC-FR-07** | A repeated identical query by the same principal scope hits Layer 4 in under 100 ms; two same-role users with different ACLs never share cached results; any document/ACL mutation makes the prior key unresolvable; a near-identical query with different numbers does not return the cached answer. |
 | **AC-FR-08** | A tenant A user cannot retrieve, cite or infer tenant B content through any path; an explicit deny overrides an allow; no `tenant_id` appears in any tool schema. |
-| **AC-NR** | Each of NR-01 … NR-05 has an adversarial test that fails if the prohibition is violated. |
-| **AC-NFR-02** | The Tier-3 smoke suite passes all three quality thresholds against the pinned judge and the committed baseline. |
-| **AC-NFR-03** | The Tier-2 isolation suite passes with a non-superuser app role and RLS enabled on every tenant-scoped table. |
+| **AC-FR-09** | An invited user registers via a single-use token, logs in under `(tenant_slug, email, password)`, and immediately loses API access on `POST /v1/auth/logout` or admin deactivation; replaying a rotated refresh token revokes the entire session family; deactivating or demoting the last `tenant_admin` fails with `409 LAST_ADMIN_PROTECTED`; a newly uploaded document defaults to `private`, unreadable by another user or `tenant_admin` until explicitly shared or switched to `tenant`, while explicit-deny overrides `tenant` accessibility across PostgreSQL and Neo4j. |
+| **AC-NR** | Each of NR-01 … NR-06 has an adversarial test that fails if the prohibition is violated. |
+| **AC-NFR-01** | Tier-4 load benchmarks meet semantic cache < 100 ms, first SSE < 400 ms, fast-path P95 < 2.0 s, and multi-hop P95 < 8.0 s at 50 concurrent sessions. |
+| **AC-NFR-02** | The Tier-3 smoke suite passes all four quality thresholds (`faithfulness`, `citation_precision`, `factual_correctness`, `multi_hop_recall`) against the pinned judge and committed baseline, and canary rehearsal auto-rolls back on a > 3% `nli_pass_rate` drop. |
+| **AC-NFR-03** | The Tier-2 isolation suite passes with a non-superuser `aegis_app` role, RLS enabled on all 40 tenant-scoped tables, composite tenant FKs, and DuckDB sandbox isolation tests green. |
+| **AC-NFR-04** | Monthly availability meets 99.9%, degradation fallback tests pass without 500s, and a 50-file batch from Tenant A does not starve Tenant B's interactive queries. |
+| **AC-NFR-05** | Unit tests trip `max_iterations=3`, `max_total_tokens=32000`, `max_tool_calls=10`, and TPM/RPM limits at exact bounds, and startup rejects any unpinned model alias. |
+| **AC-NFR-06** | Single-document, user, and tenant-wide GDPR erasure drills pass post-erasure abstention checks, WORM audit logs survive tenant KMS key destruction under `AUDIT_KMS_KEY_ID`, ZDR headers are verified, and synthetic PII never leaks into logs/traces or mocked external providers for PII-vault tenants. |
+| **AC-NFR-07** | Automated Playwright + `axe-core` UI E2E checks pass WCAG 2.1 AA with zero serious/critical violations across `UI-01`–`UI-06` and admin console flows. |
+| **AC-NFR-08** | Every failure mode in [OPERATIONS.md](OPERATIONS.md) §6 maps to an active metric/alert, nightly reconciler reports zero orphans, and end-to-end W3C `trace_id` correlation passes Tier-2 verification. |
 
 An acceptance criterion is satisfied only by a test that **fails when the behaviour is reverted**.
 
@@ -287,9 +300,4 @@ An acceptance criterion is satisfied only by a test that **fails when the behavi
 Requirement → design → work package → table → endpoint → test mapping is maintained in
 [TRACEABILITY.md](TRACEABILITY.md). That matrix, not this document, is the audit artifact for
 coverage.
-
-
-
-
-
 

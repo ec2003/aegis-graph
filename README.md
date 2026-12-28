@@ -6,8 +6,9 @@ tabular figures — with sentence-level, click-to-verify provenance and strict t
 
 > **Status: specification only.** This repository is a **v1.0 design baseline**. No
 > functional code exists yet: `src/aegis_graph/` currently contains a single placeholder
-> entry point. Every document in [`docs/`](docs/README.md) is marked
-> `Design Baseline v1.0 — NOT IMPLEMENTED`. See [Roadmap](#roadmap) for what is missing.
+> entry point. Every specification in [`docs/`](docs/README.md) is marked
+> `Design Baseline v1.0 — NOT IMPLEMENTED` (with binding decisions in [`docs/adr/`](docs/adr/README.md)
+> marked `Accepted`). See [Roadmap](#roadmap) for what is missing.
 
 ---
 
@@ -66,6 +67,7 @@ single-source-of-truth matrix.
 | [Source Code Documentation.md](docs/Source%20Code%20Documentation.md) | Target repo layout, module contracts, configuration |
 | [Database Design.md](docs/Database%20Design.md) | **Schema of record** — all DDL, indexes, RLS policies |
 | [WBS.md](docs/WBS.md) | Work breakdown, sprints, acceptance |
+| [auth-and-access-control.md](docs/auth-and-access-control.md) | Hybrid auth, roles, RBAC matrix, document ownership & accessibility |
 | [GLOSSARY.md](docs/GLOSSARY.md) | Every domain term |
 | [TRACEABILITY.md](docs/TRACEABILITY.md) | Requirement → design → work → table → endpoint → test |
 | [TESTING.md](docs/TESTING.md) · [OPERATIONS.md](docs/OPERATIONS.md) · [THREAT-MODEL.md](docs/THREAT-MODEL.md) · [DATA-PRIVACY.md](docs/DATA-PRIVACY.md) | Test strategy, runbooks, security, privacy |
@@ -89,21 +91,25 @@ cross-links at all.
 ```plaintext
 aegis-graph/
 ├── README.md                  # you are here
+├── AGENTS.md                  # operational contract for coding agents
 ├── CONTRIBUTING.md            # workflow, conventions, definition of done
 ├── SECURITY.md                # vulnerability disclosure + security invariants
 ├── CHANGELOG.md               # released changes (Keep a Changelog)
 ├── CODE_OF_CONDUCT.md
-├── .env.example               # the environment contract, executable
+├── pyproject.toml             # uv_build package & dev tooling config
+├── .editorconfig              # whitespace/indent rules
+├── .markdownlint.json         # Markdown style rules
+├── .env.example               # the authoritative executable environment contract
 ├── docs/                      # the specification set (see docs/README.md)
-│   └── adr/                   # architecture decision records
+│   └── adr/                   # architecture decision records (0001–0014)
 ├── .github/workflows/         # docs.yml — documentation integrity gate
 ├── scripts/
-│   └── check-docs.ps1         # documentation integrity gate
+│   └── check-docs.ps1         # documentation integrity gate (8 checks)
 └── src/aegis_graph/           # placeholder package (nothing implemented)
 ```
 
-The **target** application layout — `apps/api`, `apps/worker`, `packages/core`, `prompts/`,
-`evals/`, `tests/`, `docker/` — is specified in
+The **target** application layout — `apps/api`, `apps/ml-inference`, `apps/worker`, `apps/web`,
+`packages/core`, `prompts/`, `evals/`, `tests/`, `docker/` — is specified in
 [Source Code Documentation.md](docs/Source%20Code%20Documentation.md) §6.1 and is not yet
 created. That gap is deliberate and tracked in the roadmap below.
 

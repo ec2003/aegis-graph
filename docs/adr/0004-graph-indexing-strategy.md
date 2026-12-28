@@ -3,14 +3,14 @@
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Deciders:** ML, Platform Engineering
-- **Affects:** [SRS.md](../SRS.md) FR-03/FR-07, [TDD.md](../TDD.md) §4.3, [WBS.md](../WBS.md) §2.3
+- **Affects:** [SRS.md](../SRS.md) FR-03/FR-07, [TDD.md](../TDD.md) §4.3, [WBS.md](../WBS.md) 2.3
 
 ## Context
 
 [AegisGraph.md](../AegisGraph.md) left the graph indexing strategy open: standardise on
 **HippoRAG 2 / LazyGraphRAG** (cheap triple-to-passage indexing + Personalized PageRank) or
 retain full **Leiden community summaries** (expensive upfront LLM summarisation of every
-cluster). [SRS.md](../SRS.md) FR-03 meanwhile promised "Global/HippoRAG retrieval" *and*
+cluster). [SRS.md](../SRS.md) FR-03 meanwhile promised "Global/HippoRAG retrieval" _and_
 [Database Design.md](../Database%20Design.md) reserved a `CommunitySummary` node type, so both
 were half-specified.
 

@@ -1,6 +1,6 @@
 # 0001. Hybrid multi-store architecture and store ownership
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — splits persistent `noeviction` auth-state Redis from ephemeral cache Redis)
 - **Date:** 2026-12-07
 - **Deciders:** Platform Engineering, Data
 - **Affects:** [Architecture.md](../Architecture.md), [TDD.md](../TDD.md), [Database Design.md](../Database%20Design.md), [SyRS.md](../SyRS.md)
@@ -34,8 +34,7 @@ Consequently:
   Postgres by `document_chunks.vector_store_id`. `pgvector` is **not** used.
 - **BM25 lexical search is PostgreSQL full-text search** (`document_chunks.search_tsv`,
   GIN-indexed). Neo4j holds no lexical index.
-- **Postgres `entities` / `entity_mentions` / `document_links` are canonical** and satisfy the
-  `claim_citations` FK chain. Neo4j mirrors them as `:Entity` / `:RELATES_TO` for traversal.
+- **Postgres `entities` / `entity_mentions` / `entity_relations` / `document_links` are canonical** while `claim_citations` FK-locks directly to `document_chunks`, `extracted_tables`, and `document_versions` ([ADR-0009](0009-citation-locking-and-erasure-lifecycle.md)). Neo4j mirrors entities and relations as `:Entity` / `:RELATES_TO` for traversal.
   The reconciler treats Postgres as truth and repairs Neo4j, never the reverse.
 
 ## Consequences

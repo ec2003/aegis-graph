@@ -12,7 +12,7 @@ single-source-of-truth matrix, and the documentation conventions.
 
 ## 1. Definition of Ready
 
-A work item can be *started* only when it has:
+A work item can be _started_ only when it has:
 
 1. A requirement or work-package ID (`FR-05`, `WBS 3.2.2`) traceable in
    [`docs/TRACEABILITY.md`](docs/TRACEABILITY.md).
@@ -22,7 +22,7 @@ A work item can be *started* only when it has:
 
 ## 2. Definition of Done
 
-A work item is *done* only when:
+A work item is _done_ only when:
 
 1. Code is merged, with tests at the tier the change warrants (see §5).
 2. The owning document is updated **in the same PR** — a behaviour change and its
@@ -34,15 +34,31 @@ A work item is *done* only when:
 
 ---
 
-## 3. Branching and commits
+## 3. Git workflow
+
+AegisGraph follows **GitHub Flow** (trunk-based development): `main` is protected and always
+releasable. All changes land through short-lived branches and pull requests.
+
+### 3.1 Branching and naming
+
+Cut every branch from an up-to-date `origin/main` (`git fetch origin && git checkout -b <branch> origin/main`):
 
 | Branch | Purpose |
 | :--- | :--- |
-| `main` | Always releasable. Protected. |
-| `feat/<short-slug>` | Feature work |
+| `main` | Always releasable. Protected — never commit or push directly. |
+| `feat/<short-slug>` | New feature or capability |
 | `fix/<short-slug>` | Defect repair |
-| `docs/<short-slug>` | Documentation-only |
-| `chore/<short-slug>` | Tooling, deps, CI |
+| `docs/<short-slug>` | Documentation-only changes |
+| `chore/<short-slug>` | Tooling, dependencies, CI, housekeeping |
+| `refactor/<short-slug>` | Internal restructuring without behaviour change |
+| `test/<short-slug>` | Test-only additions or fixes |
+
+### 3.2 Keeping a branch up to date
+
+- **Before pushing (unpushed branch):** rebase onto `origin/main` (`git fetch origin && git rebase origin/main`) to keep branch history linear.
+- **After pushing (open PR):** merge `origin/main` into the PR branch (`git fetch origin && git merge origin/main`). Do not force-push or rewrite pushed PR history; the intermediate merge commit disappears when the PR is squash-merged.
+
+### 3.3 Commits and working-tree hygiene
 
 Commits follow **Conventional Commits**:
 
@@ -55,20 +71,30 @@ Refs: FR-05, WBS 3.2.2
 ```
 
 Types: `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`.
-Scopes mirror the target layout: `api`, `worker`, `core`, `agent`, `retrievers`, `cache`,
-`security`, `db`, `docs`.
+Scopes mirror the target layout: `api`, `ml-inference`, `worker`, `web`, `core`, `agent`,
+`retrievers`, `cache`, `security`, `auth`, `observability`, `cli`, `db`, `docs`.
 
 Rules:
 
-- One logical change per commit. A schema change and its DDL doc edit are one commit.
-- Never commit generated artefacts, model weights, `.env` files, or traces containing prompts.
-- Sign your commits if you can.
+- **One logical change per commit.** A schema change and its DDL doc edit are one commit; a behaviour change and its specification never land separately.
+- **Scoped staging:** stage only files belonging to the current task — avoid `git add -A` or `git add .` when unrelated dirty files exist in the working tree.
+- **Lock file (`uv.lock`):** committed to Git for reproducible builds. Regenerate it only via `uv lock` or `uv sync` inside a `build(deps)` commit, and never hand-edit it.
+- **No secrets or artefacts:** never commit generated artefacts, model weights, `.env` files, or traces/fixtures containing prompts or PII.
+- **Hooks and signing:** sign commits when configured and never bypass local git hooks or signing (`--no-verify`, `--no-gpg-sign`).
+
+### 3.4 Merging, cleanup, and releases
+
+- **Squash-and-merge:** PRs merge into `main` via **squash-and-merge** using a Conventional Commit PR title, keeping `main` linear with one logical commit per PR. Humans always review and merge PRs.
+- **Post-merge cleanup:** delete the merged remote branch on GitHub, fast-forward local `main` (`git pull --ff-only`), and remove the merged local branch (`git branch -d <branch>`).
+- **Releases:** cut releases directly on `main` using annotated SemVer tags (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) paired with promoting `CHANGELOG.md` entries from `Unreleased`.
 
 ---
 
 ## 4. Pull requests
 
-Every PR must contain:
+PR titles must follow **Conventional Commits** (`<type>(<scope>): <imperative summary>`) because
+they become the squash commit message on `main`. Use
+[`.github/pull_request_template.md`](.github/pull_request_template.md); every PR must contain:
 
 - **What and why** — link the requirement/work-package ID.
 - **Blast radius** — which documents, tables, endpoints and queues are touched.
@@ -76,6 +102,10 @@ Every PR must contain:
   command and its output is.
 - **Documentation impact** — which document you changed, or an explicit `no doc impact` with a
   reason.
+
+Agent-assisted PRs follow the tiered autonomy boundary in [`AGENTS.md`](AGENTS.md) §2 (routine
+changes may push and open a PR after local checks; sensitive changes require human approval
+before push/PR; humans always merge).
 
 Review checklist for the reviewer:
 
@@ -96,8 +126,9 @@ The four tiers are specified in [`docs/TDD.md`](docs/TDD.md) §4.4 and operation
 
 | Tier | Trigger | Budget |
 | :--- | :--- | :--- |
-| 1 — unit + docs + lint + vuln scan | every PR | < 2 min |
-| 2 — Testcontainers integration (Postgres RLS, Neo4j ACL, Redis, MinIO) | backend/worker changes | ~4 min |
+| 1 — unit + docs + lint + `mypy` + vuln scan | every PR | < 2 min |
+| 2 — Testcontainers integration (Postgres RLS, Neo4j ACL, Redis Cache/Auth, ClamAV, MinIO) | `api/`, `worker/`, `ml-inference/`, `core/db/`, `core/security/`, `core/retrievers/`, `core/cache/`, `core/observability/` | ~4 min |
+| UI — Playwright E2E + `axe-core` WCAG 2.1 AA | `apps/web/` | ~3 min |
 | 3 — stratified Ragas smoke (20 questions, pinned judge) | prompts, agent, retrievers, parsers | ~4 min |
 | 4 — full golden set, red-team corpus, load test | nightly | unbounded |
 
