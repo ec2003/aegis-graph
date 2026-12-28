@@ -5,10 +5,17 @@ on:
     paths:
       - "docs/**"
       - "*.md"
+      - ".env.example"
       - "scripts/check-docs.ps1"
       - ".github/workflows/docs.yml"
   push:
     branches: [main]
+    paths:
+      - "docs/**"
+      - "*.md"
+      - ".env.example"
+      - "scripts/check-docs.ps1"
+      - ".github/workflows/docs.yml"
 
 permissions:
   contents: read
@@ -20,8 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Fails on: leaked Markdown escapes, unbalanced code fences, broken relative links,
-      # a document missing from docs/README.md, or a missing document-control banner.
+      # Runs all 7 offline integrity checks: leaked escapes, balanced fences with language tags,
+      # relative file + #anchor links, docs/ + adr/ index coverage, banners + kebab-case names,
+      # ADR-0003 single CREATE TABLE file, and two-way .env.example <-> Source Code Doc §6.3 parity.
       # Runs with the PowerShell standard library only - no node, no network.
       - name: Run check-docs
         shell: pwsh

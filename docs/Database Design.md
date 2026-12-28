@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-27 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-DB-007 (7 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -22,7 +22,7 @@ This relational database schema targets **PostgreSQL 16+** and enforces the core
 | **4. Identity, Access Control & Privacy** | principals, principal_memberships, local_credentials, auth_sessions, user_invitations, password_reset_tokens, tenant_auth_providers, resource_acls, pii_vault_mappings, pii_vault_token_refs | Hybrid local/OIDC auth, rotating sessions, invite-only registration, canonical Tenant Roles, Groups, Allow/Deny security filtering, ref-counted per-tenant HMAC PII vault | 1.2.4, 2.2.3, 2.2.5, 4.2.2, 6.1.4 |
 | **5. Agent Execution & Citations** | qa_sessions, qa_turns, agent_trace_steps, answer_claims, claim_citations, evidence_items | Stateful multi-hop logs, retry audits, claim-level verification, FK-locked citations, evidence display payloads | 3.2.3, 4.1.2, 5.2.1 |
 | **6. Evals & HITL Flywheel** | user_feedback, golden_eval_cases, eval_runs, eval_case_results | User hallucination reports, golden test benchmarks, CI/CD regression gates | 5.1.1–5.1.3, 6.2.2 |
-| **7. Consistency, Audit & Cache** | batches, batch_items, transactional_outbox, outbox_dead_letters, security_audit_logs, artifact_cache, artifact_cache_refs | Batch polling, transactional cross-store outbox + DLQ, append-only WORM audit trail, ref-counted Layer-1 parse cache | 1.2.4, 2.1.3, 2.3.4, 4.2.2, 5.2.2 |
+| **7. Consistency, Audit & Cache** | batches, batch_items, dsar_jobs, transactional_outbox, outbox_dead_letters, security_audit_logs, artifact_cache, artifact_cache_refs | Batch polling, async DSAR export/erasure jobs, transactional cross-store outbox + DLQ, append-only WORM audit trail, ref-counted Layer-1 parse cache | 1.2.4, 2.1.3, 2.3.4, 4.2.2, 5.2.2, 6.1.5 |
 
 **This document is the single schema of record** ([ADR-0003](adr/0003-schema-of-record.md)). No other
 document defines a table; [TDD.md](TDD.md) §4.1 records only the invariants the schema enforces.
@@ -53,17 +53,21 @@ CREATE TABLE tenants (
 );
 
 CREATE TABLE tenant_settings (
-    tenant_id         UUID PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-    kms_key_id        TEXT NOT NULL,
-    auth_mode         TEXT NOT NULL DEFAULT 'local_only'
-                      CHECK (auth_mode IN ('local_only', 'hybrid', 'oidc_only')),
-    hipaa_profile     BOOLEAN NOT NULL DEFAULT FALSE,
-    pii_vault_enabled BOOLEAN NOT NULL DEFAULT FALSE,
-    leiden_enabled    BOOLEAN NOT NULL DEFAULT FALSE,
-    retention_days    INTEGER NOT NULL DEFAULT 2555 CHECK (retention_days > 0),
-    tpm_limit         INTEGER NOT NULL DEFAULT 100000 CHECK (tpm_limit > 0),
-    rpm_limit         INTEGER NOT NULL DEFAULT 600 CHECK (rpm_limit > 0),
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    tenant_id               UUID PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    kms_key_id              TEXT NOT NULL,
+    pii_hmac_key_ciphertext BYTEA, -- KMS-wrapped 32-byte per-tenant HMAC key for PII_<TYPE>_<hash8> (ADR-0008, ADR-0013)
+    locale                  TEXT NOT NULL DEFAULT 'en-US',
+    corpus_epoch            BIGINT NOT NULL DEFAULT 1 CHECK (corpus_epoch >= 1), -- monotonic seed for REDIS_URL cold-start recovery
+    auth_mode               TEXT NOT NULL DEFAULT 'local_only'
+                            CHECK (auth_mode IN ('local_only', 'hybrid', 'oidc_only')),
+    hipaa_profile           BOOLEAN NOT NULL DEFAULT FALSE,
+    pii_vault_enabled       BOOLEAN NOT NULL DEFAULT FALSE,
+    leiden_enabled          BOOLEAN NOT NULL DEFAULT FALSE,
+    retention_days          INTEGER NOT NULL DEFAULT 2555 CHECK (retention_days > 0),
+    tpm_limit               INTEGER NOT NULL DEFAULT 100000 CHECK (tpm_limit > 0),
+    rpm_limit               INTEGER NOT NULL DEFAULT 600 CHECK (rpm_limit > 0),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (pii_vault_enabled = FALSE OR pii_hmac_key_ciphertext IS NOT NULL)
 );
 
 CREATE TABLE tenant_glossaries (
@@ -99,8 +103,9 @@ CREATE TABLE documents (
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at              TIMESTAMPTZ,
+    CHECK ((status = 'deleted') = (deleted_at IS NOT NULL)),
     UNIQUE (tenant_id, document_id)
-    -- Partial uniqueness on (tenant_id, external_source_uri) WHERE status <> 'deleted' in indexes below
+    -- Partial uniqueness on (tenant_id, external_source_uri) for connector uploads in indexes below
 );
 
 CREATE TABLE document_versions (
@@ -120,16 +125,21 @@ CREATE TABLE document_versions (
     ingestion_status         TEXT NOT NULL DEFAULT 'pending'
                              CHECK (ingestion_status IN (
                                  'pending', 'quarantine_passed', 'quarantined',
-                                 'parsing', 'embedding', 'indexed', 'failed', 'superseded'
+                                 'parsing', 'embedding', 'pending_acl_review',
+                                 'indexed', 'failed', 'superseded'
                              )),
+    reindex_of_version_id    UUID,       -- non-NULL when created by POST /v1/documents/{id}/reindex (write-then-retract)
     superseded_by_version_id UUID,
     ingested_at              TIMESTAMPTZ,
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (superseded_by_version_id IS DISTINCT FROM version_id),
+    CHECK (reindex_of_version_id IS DISTINCT FROM version_id),
     UNIQUE (tenant_id, version_id),
     UNIQUE (document_id, version_number),
     FOREIGN KEY (tenant_id, document_id) REFERENCES documents(tenant_id, document_id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, reindex_of_version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE SET NULL (reindex_of_version_id),
     FOREIGN KEY (tenant_id, superseded_by_version_id) REFERENCES document_versions(tenant_id, version_id)
-    -- Partial uniqueness on (document_id, content_sha256) for non-failed/non-superseded versions in indexes below
+    -- Partial uniqueness on (document_id, content_sha256) for non-reindex active versions in indexes below
 );
 
 ALTER TABLE documents
@@ -200,8 +210,10 @@ CREATE TABLE document_chunks (
     sync_status       TEXT NOT NULL DEFAULT 'pending'
                       CHECK (sync_status IN ('pending', 'synced', 'stale', 'deleted')),
     is_active         BOOLEAN NOT NULL DEFAULT TRUE,
-    -- Built-in lexical search column complementing dense vector retrieval (indexes PII_<TYPE>_<hash8> verbatim)
-    search_tsv        TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', content_text)) STORED,
+    -- Built-in lexical search column complementing dense vector retrieval (indexes PII_<TYPE>_<hash8> verbatim; empties automatically on erasure)
+    search_tsv        TSVECTOR GENERATED ALWAYS AS (
+                          CASE WHEN is_active THEN to_tsvector('english', content_text) ELSE ''::tsvector END
+                      ) STORED,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (chunk_tier = 'child' OR parent_chunk_id IS NULL),
     UNIQUE (tenant_id, chunk_id),
@@ -228,8 +240,8 @@ CREATE TABLE extracted_tables (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, table_id),
     FOREIGN KEY (tenant_id, version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, section_id) REFERENCES document_sections(tenant_id, section_id) ON DELETE SET NULL,
-    FOREIGN KEY (tenant_id, summary_chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, section_id) REFERENCES document_sections(tenant_id, section_id) ON DELETE SET NULL (section_id),
+    FOREIGN KEY (tenant_id, summary_chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL (summary_chunk_id)
 );
 
 ```
@@ -315,9 +327,9 @@ CREATE TABLE document_links (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE NULLS NOT DISTINCT (source_version_id, source_chunk_id, target_document_id, link_type),
     FOREIGN KEY (tenant_id, source_version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, source_chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL,
+    FOREIGN KEY (tenant_id, source_chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL (source_chunk_id),
     FOREIGN KEY (tenant_id, target_document_id) REFERENCES documents(tenant_id, document_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, target_version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, target_version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE SET NULL (target_version_id)
 );
 
 ```
@@ -385,6 +397,7 @@ CREATE TABLE auth_sessions (
     family_id           UUID NOT NULL,
     refresh_token_hash  CHAR(64) UNIQUE, -- SHA-256 of ag_rt_* token; NULL for non-renewable break_glass sessions
     auth_method         TEXT NOT NULL CHECK (auth_method IN ('local', 'oidc', 'break_glass')),
+    client_mode         TEXT NOT NULL DEFAULT 'cookie' CHECK (client_mode IN ('cookie', 'token')),
     user_agent          TEXT,
     created_ip          INET,
     expires_at          TIMESTAMPTZ NOT NULL,
@@ -394,7 +407,8 @@ CREATE TABLE auth_sessions (
     revoke_reason       TEXT,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (expires_at <= absolute_expires_at),
-    CHECK (auth_method = 'break_glass' OR refresh_token_hash IS NOT NULL),
+    CHECK ((auth_method = 'break_glass' AND refresh_token_hash IS NULL)
+           OR (auth_method <> 'break_glass' AND refresh_token_hash IS NOT NULL)),
     FOREIGN KEY (tenant_id, principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE CASCADE
 );
 
@@ -402,7 +416,7 @@ CREATE TABLE auth_sessions (
 CREATE TABLE user_invitations (
     invitation_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id               UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-    email                   TEXT NOT NULL CHECK (email = lower(email)),
+    email                   TEXT CHECK (email IS NULL OR email = lower(email)), -- NULL when scrubbed on user GDPR erasure
     invited_role            TEXT NOT NULL CHECK (invited_role IN ('tenant_admin', 'analyst', 'viewer')),
     initial_group_ids       UUID[] NOT NULL DEFAULT '{}',
     token_hash              CHAR(64) NOT NULL UNIQUE, -- SHA-256 of routing-prefixed ag_inv_* token
@@ -412,8 +426,8 @@ CREATE TABLE user_invitations (
     accepted_at             TIMESTAMPTZ,
     revoked_at              TIMESTAMPTZ,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (is_bootstrap = TRUE OR invited_by_principal_id IS NOT NULL),
-    FOREIGN KEY (tenant_id, invited_by_principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE SET NULL
+    CHECK (NOT (accepted_at IS NOT NULL AND revoked_at IS NOT NULL)),
+    FOREIGN KEY (tenant_id, invited_by_principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE SET NULL (invited_by_principal_id)
 );
 
 -- Single-use password reset tokens (1 h TTL; revokes all sessions on consumption; ADR-0012)
@@ -427,7 +441,7 @@ CREATE TABLE password_reset_tokens (
     consumed_at               TIMESTAMPTZ,
     created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (tenant_id, principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, initiated_by_principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, initiated_by_principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE SET NULL (initiated_by_principal_id)
 );
 
 -- Optional per-tenant external OIDC SSO provider configuration (ADR-0012)
@@ -448,19 +462,20 @@ CREATE TABLE tenant_auth_providers (
 );
 
 CREATE TABLE resource_acls (
-    acl_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id       UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-    principal_id    UUID NOT NULL,
-    document_id     UUID,
-    section_id      UUID,
-    permission      TEXT NOT NULL CHECK (permission IN ('read', 'write', 'admin')),
-    effect          TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
-    expires_at      TIMESTAMPTZ,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    acl_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    principal_id        UUID NOT NULL,
+    document_id         UUID,
+    section_id          UUID,
+    permission          TEXT NOT NULL CHECK (permission IN ('read', 'write', 'admin')),
+    effect              TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+    expires_at          TIMESTAMPTZ,
+    expiry_processed_at TIMESTAMPTZ, -- stamped by acl_expiry sweeper after emitting ACL_CHANGED (idempotent sweep)
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Strict mutual exclusivity: an ACL binds to either a Document OR a specific Section
     CHECK ((document_id IS NOT NULL)::int + (section_id IS NOT NULL)::int = 1),
-    -- Section-level ACLs govern read visibility only (ADR-0012)
-    CHECK (section_id IS NULL OR permission = 'read'),
+    -- Section-level ACLs are read-deny overrides only (ADR-0012)
+    CHECK (section_id IS NULL OR (permission = 'read' AND effect = 'deny')),
     FOREIGN KEY (tenant_id, principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, document_id) REFERENCES documents(tenant_id, document_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, section_id) REFERENCES document_sections(tenant_id, section_id) ON DELETE CASCADE
@@ -543,6 +558,7 @@ CREATE TABLE answer_claims (
                           CHECK (verification_status IN ('supported', 'conflicting', 'unsupported_stripped')),
     verifier_score        REAL CHECK (verifier_score >= 0.0 AND verifier_score <= 1.0),
     symbolic_check_passed BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, claim_id),
     UNIQUE (turn_id, claim_index),
     FOREIGN KEY (tenant_id, turn_id) REFERENCES qa_turns(tenant_id, turn_id) ON DELETE CASCADE
@@ -561,6 +577,7 @@ CREATE TABLE claim_citations (
     quoted_span     TEXT NOT NULL,
     char_start      INTEGER CHECK (char_start IS NULL OR char_start >= 0),
     char_end        INTEGER CHECK (char_end IS NULL OR char_start IS NULL OR char_end >= char_start),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((chunk_id IS NOT NULL)::int + (table_id IS NOT NULL)::int >= 1),
     CHECK (chunk_id IS NULL OR char_start IS NOT NULL),
     FOREIGN KEY (tenant_id, claim_id) REFERENCES answer_claims(tenant_id, claim_id) ON DELETE CASCADE,
@@ -590,7 +607,7 @@ CREATE TABLE user_feedback (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, feedback_id),
     FOREIGN KEY (tenant_id, turn_id) REFERENCES qa_turns(tenant_id, turn_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, claim_id) REFERENCES answer_claims(tenant_id, claim_id) ON DELETE SET NULL,
+    FOREIGN KEY (tenant_id, claim_id) REFERENCES answer_claims(tenant_id, claim_id) ON DELETE SET NULL (claim_id),
     FOREIGN KEY (tenant_id, user_principal_id) REFERENCES principals(tenant_id, principal_id)
 );
 
@@ -606,13 +623,15 @@ CREATE TABLE golden_eval_cases (
     expected_document_ids   UUID[] NOT NULL DEFAULT '{}',
     expected_answer_rubric  TEXT NOT NULL,
     required_facts_jsonb    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expected_missing_facts  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expected_conflict       BOOLEAN NOT NULL DEFAULT FALSE,
     forbidden_phrases_jsonb JSONB NOT NULL DEFAULT '[]'::jsonb,
     should_abstain          BOOLEAN NOT NULL DEFAULT FALSE,
     source                  TEXT NOT NULL DEFAULT 'manual',
     is_active               BOOLEAN NOT NULL DEFAULT TRUE,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, eval_case_id),
-    FOREIGN KEY (tenant_id, source_feedback_id) REFERENCES user_feedback(tenant_id, feedback_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, source_feedback_id) REFERENCES user_feedback(tenant_id, feedback_id) ON DELETE SET NULL (source_feedback_id)
 );
 
 CREATE TABLE eval_runs (
@@ -648,7 +667,7 @@ CREATE TABLE eval_case_results (
     UNIQUE (run_id, eval_case_id),
     FOREIGN KEY (tenant_id, run_id) REFERENCES eval_runs(tenant_id, run_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, eval_case_id) REFERENCES golden_eval_cases(tenant_id, eval_case_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, turn_id) REFERENCES qa_turns(tenant_id, turn_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, turn_id) REFERENCES qa_turns(tenant_id, turn_id) ON DELETE SET NULL (turn_id)
 );
 
 ```
@@ -666,15 +685,18 @@ CREATE TABLE batches (
     created_by_principal_id UUID NOT NULL,
     glossary_id             UUID,
     idempotency_key         TEXT NOT NULL,
+    request_sha256          CHAR(64) NOT NULL,
     idempotency_expires_at  TIMESTAMPTZ NOT NULL DEFAULT (now() + INTERVAL '24 hours'),
     status                  TEXT NOT NULL DEFAULT 'queued'
                             CHECK (status IN ('queued','running','partial','succeeded','failed')),
     item_count              INTEGER NOT NULL DEFAULT 0 CHECK (item_count >= 0),
+    accepted_count          INTEGER NOT NULL DEFAULT 0 CHECK (accepted_count >= 0),
+    rejected_count          INTEGER NOT NULL DEFAULT 0 CHECK (rejected_count >= 0),
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at            TIMESTAMPTZ,
     UNIQUE (tenant_id, batch_id),
     FOREIGN KEY (tenant_id, created_by_principal_id) REFERENCES principals(tenant_id, principal_id),
-    FOREIGN KEY (tenant_id, glossary_id) REFERENCES tenant_glossaries(tenant_id, glossary_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, glossary_id) REFERENCES tenant_glossaries(tenant_id, glossary_id) ON DELETE SET NULL (glossary_id)
 );
 
 CREATE TABLE batch_items (
@@ -685,7 +707,8 @@ CREATE TABLE batch_items (
     ingestion_status TEXT NOT NULL DEFAULT 'pending'
                      CHECK (ingestion_status IN (
                          'pending', 'quarantine_passed', 'quarantined',
-                         'parsing', 'embedding', 'indexed', 'failed', 'superseded'
+                         'parsing', 'embedding', 'pending_acl_review',
+                         'indexed', 'failed', 'superseded'
                      )),
     error_code       TEXT,
     error_detail     TEXT,
@@ -694,6 +717,24 @@ CREATE TABLE batch_items (
     FOREIGN KEY (tenant_id, batch_id) REFERENCES batches(tenant_id, batch_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, document_id) REFERENCES documents(tenant_id, document_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE CASCADE
+);
+
+-- Async GDPR DSAR export & erasure job state (scope 'document' | 'user'; tenant offboarding is aegis-admin CLI only)
+CREATE TABLE dsar_jobs (
+    dsar_job_id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id                 UUID NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    job_type                  TEXT NOT NULL CHECK (job_type IN ('export', 'erase')),
+    scope                     TEXT NOT NULL CHECK (scope IN ('document', 'user')),
+    target_id                 UUID NOT NULL,
+    requested_by_principal_id UUID,
+    status                    TEXT NOT NULL DEFAULT 'queued'
+                              CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    export_s3_uri             TEXT,
+    export_expires_at         TIMESTAMPTZ,
+    error_detail              TEXT,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at              TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, requested_by_principal_id) REFERENCES principals(tenant_id, principal_id) ON DELETE SET NULL (requested_by_principal_id)
 );
 
 -- Transactional outbox (ADR-0002, ADR-0013). Written in the SAME transaction as the state change;
@@ -752,8 +793,12 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_audit_no_update BEFORE UPDATE OR DELETE ON security_audit_logs
     FOR EACH ROW EXECUTE FUNCTION reject_audit_mutation();
 
--- Application role can INSERT/SELECT only; UPDATE/DELETE revoked in addition to trigger (I-9).
-REVOKE UPDATE, DELETE ON security_audit_logs FROM aegis_app;
+CREATE TRIGGER trg_audit_no_truncate BEFORE TRUNCATE ON security_audit_logs
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_audit_mutation();
+
+-- Prerequisite: roles aegis_app and aegis_outbox_relay exist prior to migration grant step.
+-- Application role can INSERT/SELECT only; UPDATE/DELETE/TRUNCATE revoked in addition to triggers (I-9).
+REVOKE UPDATE, DELETE, TRUNCATE ON security_audit_logs FROM aegis_app, PUBLIC;
 
 -- Layer 1 content-addressed artifact cache (tenant-scoped; never shared across tenants).
 CREATE TABLE artifact_cache (
@@ -812,6 +857,9 @@ CREATE TABLE evidence_items (
                         CHECK (evidence_type IN ('pdf_passage','image_region','sql','graph_path')),
     document_id         UUID,
     version_id          UUID,
+    section_id          UUID,
+    source_document_ids UUID[] NOT NULL DEFAULT '{}', -- all contributing docs (required for multi-doc graph_path auth)
+    asset_id            UUID,          -- cropped visual asset ID for image_region citations
     chunk_id            UUID,
     table_id            UUID,
     entity_relation_ids UUID[] NOT NULL DEFAULT '{}',
@@ -822,19 +870,21 @@ CREATE TABLE evidence_items (
     rows_jsonb          JSONB,
     subgraph_jsonb      JSONB,
     nli_score           REAL CHECK (nli_score IS NULL OR (nli_score >= 0.0 AND nli_score <= 1.0)),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, evidence_id),
     UNIQUE (turn_id, display_label),
     FOREIGN KEY (tenant_id, turn_id) REFERENCES qa_turns(tenant_id, turn_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, document_id) REFERENCES documents(tenant_id, document_id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, version_id) REFERENCES document_versions(tenant_id, version_id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL,
-    FOREIGN KEY (tenant_id, table_id) REFERENCES extracted_tables(tenant_id, table_id) ON DELETE SET NULL
+    FOREIGN KEY (tenant_id, section_id) REFERENCES document_sections(tenant_id, section_id) ON DELETE SET NULL (section_id),
+    FOREIGN KEY (tenant_id, chunk_id) REFERENCES document_chunks(tenant_id, chunk_id) ON DELETE SET NULL (chunk_id),
+    FOREIGN KEY (tenant_id, table_id) REFERENCES extracted_tables(tenant_id, table_id) ON DELETE SET NULL (table_id)
 );
 
 ALTER TABLE claim_citations
     ADD CONSTRAINT fk_claim_citations_evidence
     FOREIGN KEY (tenant_id, evidence_id) REFERENCES evidence_items(tenant_id, evidence_id)
-    ON DELETE SET NULL;
+    ON DELETE SET NULL (evidence_id);
 ```
 
 **Provenance note.** `claim_citations` (section 5) references `chunk_id` + `version_id` directly, so
@@ -855,7 +905,7 @@ DECLARE t TEXT;
 BEGIN
     FOREACH t IN ARRAY ARRAY[
         'tenant_settings','tenant_glossaries','documents','document_versions','ingestion_jobs',
-        'batches','batch_items','document_sections','document_chunks','extracted_tables',
+        'batches','batch_items','dsar_jobs','document_sections','document_chunks','extracted_tables',
         'entities','entity_mentions','entity_relations','entity_merge_candidates','document_links',
         'principals','principal_memberships','local_credentials','auth_sessions',
         'user_invitations','password_reset_tokens','tenant_auth_providers',
@@ -873,13 +923,19 @@ BEGIN
             t);
     END LOOP;
 END $$;
+
+-- Explicit cross-tenant queue policies for aegis_outbox_relay (NO BYPASSRLS; scoped strictly to outbox/DLQ tables).
+CREATE POLICY outbox_relay_access ON transactional_outbox
+    FOR ALL TO aegis_outbox_relay USING (true) WITH CHECK (true);
+CREATE POLICY outbox_relay_dlq_access ON outbox_dead_letters
+    FOR ALL TO aegis_outbox_relay USING (true) WITH CHECK (true);
 ```
 
 **Database role boundaries (Invariant I-2):**
 
-- **`aegis_app` (`DATABASE_URL` — `rag-api` & standard worker tasks):** Non-owner, no `BYPASSRLS`, no `SUPERUSER`. Every tenant query executes inside `SET LOCAL app.current_tenant_id`. Has `SELECT`-only access on `tenants(tenant_id, slug, status)` for pre-auth login slug lookup.
-- **`aegis_outbox_relay` (`DATABASE_OUTBOX_URL` — outbox relay & reconciler worker only):** Restricted exclusively to `transactional_outbox`, `outbox_dead_letters`, and `SELECT` on `tenants(tenant_id)` to claim batches across tenants; switches to `SET LOCAL app.current_tenant_id` via `aegis_app`-equivalent RLS permissions when reading tenant payload rows.
-- **`aegis_migrator` / `aegis_admin` (`DATABASE_MIGRATION_URL` / `DATABASE_ADMIN_URL` — Alembic & `aegis-admin` CLI only):** Never deployed to `rag-api` pods; owns DDL migrations and operator-driven tenant provisioning/suspension.
+- **`aegis_app` (`DATABASE_URL` — `rag-api` & `rag-worker-ingest`):** Non-owner, no `BYPASSRLS`, no `SUPERUSER`. Every tenant query executes inside `SET LOCAL app.current_tenant_id`. Has `SELECT`-only access on `tenants(tenant_id, slug, status)` for pre-auth login slug lookup.
+- **`aegis_outbox_relay` (`DATABASE_OUTBOX_URL` — `rag-worker-outbox` only):** Non-owner, no `BYPASSRLS`, no `SUPERUSER`. Uses `outbox_relay_access` / `outbox_relay_dlq_access` policies to claim cross-tenant batches from `transactional_outbox` and `outbox_dead_letters`, plus `SELECT` on `tenants(tenant_id, status)` to iterate active tenants for the reconciler and ACL-expiry sweeper. For all tenant payload hydration and status updates (`documents`, `document_versions`, `document_chunks`, `document_sections`, `resource_acls`, `entities`, `entity_relations`, `dsar_jobs`, `tenant_settings`, `principals`, `principal_memberships`, `pii_vault_mappings`, `pii_vault_token_refs`, `artifact_cache`, `artifact_cache_refs`), it MUST open a transaction with `SET LOCAL app.current_tenant_id` subject to `tenant_isolation` RLS.
+- **`aegis_migrator` / `aegis_admin` (`DATABASE_MIGRATION_URL` / `DATABASE_ADMIN_URL` — Alembic & `aegis-admin` CLI only):** Never deployed to `rag-api` or `rag-worker-*` pods; owns DDL migrations and operator-driven tenant provisioning, suspension, break-glass management, and tenant-wide offboarding (`aegis-admin tenant erase`).
 
 A Tier-2 test asserts `aegis_app` has no `BYPASSRLS` and fails any cross-tenant read or write.
 
@@ -897,18 +953,19 @@ One vocabulary per state machine and constrained domain. The API reports these n
 | `documents` | `status` | `draft` (presigned, not yet uploaded), `active`, `archived`, `deleted` |
 | `documents` | `accessibility` | `private` (owner only, default), `restricted` (owner + explicit `resource_acls`), `tenant` (all active tenant users minus explicit denies) |
 | `documents` | `doc_type` | `pdf`, `docx`, `xlsx`, `pptx`, `csv`, `png`, `jpeg` |
-| `document_versions` | `ingestion_status` | `pending`, `quarantine_passed`, `quarantined` (security rejected), `parsing`, `embedding`, `indexed`, `failed`, `superseded` |
+| `document_versions` | `ingestion_status` | `pending`, `quarantine_passed`, `quarantined` (security rejected), `parsing`, `embedding`, `pending_acl_review` (v2 unmatched section-deny review gate), `indexed`, `failed`, `superseded` |
 | `ingestion_jobs` | `stage` | `quarantine`, `parse`, `chunk`, `extract_entities`, `embed_sync`, `complete` |
 | `ingestion_jobs` | `status` | `queued`, `running`, `succeeded`, `failed` |
 | `batches` | `status` | `queued`, `running`, `partial`, `succeeded`, `failed` |
+| `dsar_jobs` | `job_type` / `scope` / `status` | `export`, `erase` / `document`, `user` / `queued`, `running`, `completed`, `failed` |
 | `document_chunks` | `chunk_tier` / `chunk_type` | `parent`, `child` / `paragraph`, `list`, `table_summary`, `footnote`, `header` |
 | `document_chunks` | `sync_status` | `pending`, `synced`, `stale`, `deleted` |
 | `entity_merge_candidates` | `status` | `pending`, `approved`, `rejected` |
 | `document_links` | `link_type` | `cites`, `amends`, `supersedes`, `contradicts`, `implements`, `related` |
 | `principals` | `principal_type` | `user`, `group`, `role`, `service` |
 | `principals` | `tenant_role` | `tenant_admin`, `analyst`, `viewer` (required on `principal_type = 'user'`; `NULL` otherwise) |
-| `resource_acls` | `permission` / `effect` | `read`, `write`, `admin` (`section_id` rows constrained to `read` only) / `allow`, `deny` |
-| `auth_sessions` | `auth_method` | `local`, `oidc`, `break_glass` |
+| `resource_acls` | `permission` / `effect` | `read`, `write`, `admin` / `allow`, `deny` (`section_id` rows constrained to `permission = 'read'` and `effect = 'deny'` only) |
+| `auth_sessions` | `auth_method` / `client_mode` | `local`, `oidc`, `break_glass` / `cookie`, `token` |
 | `qa_turns` | `routed_intent` | `single_hop`, `multi_hop`, `aggregation`, `global_thematic`, `clarify`, `out_of_domain` |
 | `qa_turns` | `degradation_tier` | `none`, `vector_bm25`, `bm25` |
 | `agent_trace_steps` | `step_type` / `status` | `route`, `decompose`, `tool_call`, `sufficiency_check`, `retry`, `synthesize`, `fact_verify`, `symbolic_guard` / `ok`, `retried`, `failed`, `abstained` |
@@ -931,19 +988,21 @@ the API and the schema disagreed about what `GET /v1/batches/{id}` should return
 ```sql
 -- 1. Document registry, active chunks & hybrid lexical search
 CREATE UNIQUE INDEX idx_documents_active_source_uri ON documents (tenant_id, external_source_uri)
-    WHERE status <> 'deleted';
+    WHERE status <> 'deleted' AND source_system <> 'upload';
 CREATE INDEX idx_documents_list_active ON documents (tenant_id, status, created_at DESC, document_id);
 CREATE INDEX idx_documents_accessibility ON documents (tenant_id, accessibility)
     WHERE status = 'active';
 CREATE INDEX idx_documents_owner ON documents (tenant_id, owner_principal_id)
     WHERE status <> 'deleted';
 CREATE UNIQUE INDEX idx_doc_versions_active_sha256 ON document_versions (document_id, content_sha256)
-    WHERE content_sha256 IS NOT NULL AND ingestion_status NOT IN ('failed', 'quarantined', 'superseded');
+    WHERE content_sha256 IS NOT NULL AND reindex_of_version_id IS NULL
+      AND ingestion_status NOT IN ('failed', 'quarantined', 'superseded');
 CREATE INDEX idx_doc_versions_tenant_sha256 ON document_versions (tenant_id, content_sha256)
     WHERE content_sha256 IS NOT NULL;
 CREATE INDEX idx_ingestion_jobs_version ON ingestion_jobs (tenant_id, version_id, created_at DESC);
 CREATE INDEX idx_batches_creator ON batches (tenant_id, created_by_principal_id, created_at DESC);
-CREATE INDEX idx_batches_idempotency ON batches (tenant_id, idempotency_key, idempotency_expires_at);
+CREATE UNIQUE INDEX idx_batches_idempotency ON batches (tenant_id, idempotency_key);
+CREATE INDEX idx_dsar_jobs_status ON dsar_jobs (tenant_id, status, created_at DESC);
 CREATE INDEX idx_chunks_active_version ON document_chunks (tenant_id, version_id, chunk_index)
     WHERE is_active = TRUE;
 CREATE INDEX idx_chunks_parent ON document_chunks (parent_chunk_id)
@@ -972,13 +1031,15 @@ CREATE UNIQUE INDEX idx_principals_tenant_external_idp ON principals (tenant_id,
     WHERE external_idp_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_principals_tenant_email ON principals (tenant_id, lower(email))
     WHERE principal_type = 'user' AND email IS NOT NULL;
+CREATE UNIQUE INDEX idx_principals_group_name ON principals (tenant_id, lower(display_name))
+    WHERE principal_type = 'group';
 CREATE INDEX idx_memberships_group ON principal_memberships (tenant_id, group_principal_id);
 CREATE INDEX idx_memberships_member ON principal_memberships (tenant_id, member_principal_id);
 CREATE INDEX idx_auth_sessions_active_principal ON auth_sessions (tenant_id, principal_id)
     WHERE revoked_at IS NULL;
 CREATE INDEX idx_auth_sessions_family ON auth_sessions (tenant_id, family_id);
 CREATE UNIQUE INDEX idx_invitations_pending_email ON user_invitations (tenant_id, lower(email))
-    WHERE accepted_at IS NULL AND revoked_at IS NULL;
+    WHERE email IS NOT NULL AND accepted_at IS NULL AND revoked_at IS NULL;
 CREATE INDEX idx_password_reset_active ON password_reset_tokens (tenant_id, principal_id)
     WHERE consumed_at IS NULL;
 CREATE UNIQUE INDEX idx_acls_unique_doc_perm ON resource_acls (tenant_id, principal_id, document_id, permission)
@@ -994,10 +1055,11 @@ CREATE INDEX idx_acls_sec_lookup ON resource_acls (tenant_id, principal_id, sect
 CREATE INDEX idx_acls_sec_reverse ON resource_acls (tenant_id, section_id)
     WHERE section_id IS NOT NULL;
 CREATE INDEX idx_acls_expires_at ON resource_acls (expires_at)
-    WHERE expires_at IS NOT NULL;
+    WHERE expires_at IS NOT NULL AND expiry_processed_at IS NULL;
 
 -- 5. Sessions, traceability, citation uniqueness & HITL triage
 CREATE INDEX idx_qa_sessions_user ON qa_sessions (tenant_id, user_principal_id, created_at DESC);
+CREATE INDEX idx_evidence_items_created ON evidence_items (tenant_id, created_at);
 CREATE UNIQUE INDEX idx_claim_citations_chunk_unique ON claim_citations (claim_id, chunk_id, char_start)
     WHERE chunk_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_claim_citations_table_unique ON claim_citations (claim_id, table_id)
@@ -1007,12 +1069,13 @@ CREATE INDEX idx_claim_citations_chunk ON claim_citations (chunk_id)
     WHERE chunk_id IS NOT NULL;
 CREATE INDEX idx_claim_citations_table ON claim_citations (table_id)
     WHERE table_id IS NOT NULL;
-CREATE INDEX idx_trace_turn_step ON agent_trace_steps (turn_id, step_ordinal);
 CREATE INDEX idx_trace_retrieved_chunks_gin ON agent_trace_steps USING GIN (retrieved_chunk_ids);
 CREATE INDEX idx_feedback_triage ON user_feedback (tenant_id, triage_status, created_at DESC);
 
 -- 6. Outbox drain, GDPR refs & audit forensics
 CREATE INDEX idx_outbox_pending ON transactional_outbox (available_at)
+    WHERE processed_at IS NULL;
+CREATE INDEX idx_outbox_agg_order ON transactional_outbox (tenant_id, aggregate_id, event_id)
     WHERE processed_at IS NULL;
 CREATE INDEX idx_pii_refs_version ON pii_vault_token_refs (tenant_id, version_id);
 CREATE INDEX idx_artifact_refs_version ON artifact_cache_refs (tenant_id, version_id);
@@ -1026,5 +1089,5 @@ CREATE INDEX idx_audit_tenant_action ON security_audit_logs (tenant_id, action, 
 
 * **3-Tier Document Accessibility & Explicit-Deny ACL Resolution:** Every retrieval tool resolves the caller's `effective_principal_ids` (direct `user_principal_id`, cycle-safe active recursive `principal_memberships` groups, and synthetic `tenant:<tenant_id>:all_users`). A document is readable if and only if **zero** active `effect = 'deny'` (`permission = 'read'`) rows match on the document (or ancestor section for `ltree` section reads) **and** at least one of the following holds: (a) caller is `documents.owner_principal_id`, (b) `documents.accessibility = 'tenant'`, or (c) an active `effect = 'allow'` row matches for `documents.accessibility = 'restricted'` ([auth-and-access-control.md](auth-and-access-control.md) §4). `tenant_admin` has **no** silent read bypass on `private` or `restricted` documents. Pass the authorized scope to Neo4j and DuckDB _before_ retrieval executes.
 * **Row-Level Security (RLS) & Composite Tenant FKs:** PostgreSQL RLS (`ENABLE` + `FORCE ROW LEVEL SECURITY` with `USING` and `WITH CHECK`) plus composite `(tenant_id, id)` foreign keys enforce tenant isolation at both row and referential layers.
-* **Time-Based Partitioning:** Partition `qa_turns` and `agent_trace_steps` monthly by `created_at` once trace volume exceeds roughly 10 million rows, keeping recent traces hot in RAM while archiving older partitions to object storage.
+* **Time-Based Partitioning & Archival:** When trace volume exceeds roughly 10 million rows, partition `qa_turns`, `agent_trace_steps`, and `evidence_items` monthly by `created_at` (including `created_at` in composite PK/UNIQUE constraints on partitioned tables); until partitioned, scheduled 90-day archival/purge jobs operate on `created_at` indexes across `qa_sessions`, `qa_turns`, `answer_claims`, `claim_citations`, `agent_trace_steps`, and `evidence_items` ([DATA-PRIVACY.md](DATA-PRIVACY.md) §3).
 * **Soft-Delete Grace Window & GDPR Tombstoning:** Never hard-delete a `document_version` referenced by `claim_citations` (`ON DELETE RESTRICT` enforces this). Standard `DELETE` ([ADR-0009](adr/0009-citation-locking-and-erasure-lifecycle.md)) sets `documents.status = 'deleted'`, `deleted_at = now()`, `document_chunks.is_active = FALSE`, and `sync_status = 'stale'` so the outbox removes Neo4j nodes immediately while retaining S3 objects and `artifact_cache` for a 30-day anti-DDoS grace window. On grace expiry or formal single-document GDPR erasure ([DATA-PRIVACY.md](DATA-PRIVACY.md) §4, [ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md)), purge all S3 `VersionId`s (`raw/`, `assets/`, `parquet/`), Neo4j projections, and unreferenced `pii_vault_mappings` / `artifact_cache` rows (via `pii_vault_token_refs` / `artifact_cache_refs`), and tombstone all C2/C3 columns in place (`document_chunks`, `document_sections`, `extracted_tables`, `evidence_items`, `claim_citations.quoted_span`, `documents`/`document_versions` metadata, graph mentions/relations, and referencing QA turns).

@@ -1,6 +1,6 @@
 # AegisGraph Documentation Index
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-27
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28
 
 This directory is the **single entry point** to the AegisGraph documentation suite. Read this
 page first. It tells you what each document owns, in what order to read them, and the rules
@@ -65,8 +65,15 @@ every other document links to it.**
 | Env var names and defaults | [.env.example](../.env.example) (summarized in [Source Code Documentation.md](Source%20Code%20Documentation.md) §6.3) |
 | Infrastructure sizing, network zones, DR targets | [SyRS.md](SyRS.md) |
 | Model pinning policy & executable pins | [ADR-0005](adr/0005-model-pinning-and-provider-policy.md) + [.env.example](../.env.example) |
-| Numeric thresholds, release gates, and system acceptance criteria (`AC-FR-*`, `AC-NFR-*`) | [SRS.md](SRS.md) §4 & §7.2 |
+| Numeric thresholds, release gates, and system acceptance criteria (`AC-FR-*`, `AC-NFR-*`, `AC-NR`) | [SRS.md](SRS.md) §4 & §7.2 |
 | Work scope and deliverable-level acceptance | [WBS.md](WBS.md) |
+| Test tiers, coverage, golden-set schema, and local test commands | [TESTING.md](TESTING.md) |
+| Data classification (`C0`–`C4`), retention, DSAR, erasure & crypto-shredding | [DATA-PRIVACY.md](DATA-PRIVACY.md) |
+| Security invariants (`I-1`–`I-10`), assets, trust boundaries, and STRIDE threats | [SECURITY.md](../SECURITY.md), [THREAT-MODEL.md](THREAT-MODEL.md) |
+| SLO alerts, deploy/rollback, DR restore, and incident runbooks | [OPERATIONS.md](OPERATIONS.md) |
+| Four observability planes, W3C `trace_id`, and fail-closed redaction/audit | [ADR-0011](adr/0011-observability-logging-and-trace-correlation.md), [TDD.md](TDD.md) §4.5 |
+| Frontend SPA stack (`apps/web/`) and UI E2E/accessibility verification | [ADR-0014](adr/0014-frontend-spa-architecture.md) |
+| Ubiquitous domain terminology and acronyms | [GLOSSARY.md](GLOSSARY.md) |
 | The _why_ behind a binding technical choice | [adr/](adr/README.md) |
 
 > **Rule:** never restate a fact owned by another document. Link to it. If you need a
@@ -79,9 +86,9 @@ every other document links to it.**
 | You are | Read in this order |
 | :--- | :--- |
 | **New to the product** | [AegisGraph.md](AegisGraph.md) → [GLOSSARY.md](GLOSSARY.md) → [SRS.md](SRS.md) §1.1 → [Architecture.md](Architecture.md) |
-| **Frontend engineer** | [SRS.md](SRS.md) FR-05/FR-06/FR-09 → [auth-and-access-control.md](auth-and-access-control.md) → [API Documentation.md](API%20Documentation.md) → [Database Design.md](Database%20Design.md) §2 |
+| **Frontend engineer** | [SRS.md](SRS.md) FR-05/FR-06/FR-09 → [ADR-0014](adr/0014-frontend-spa-architecture.md) → [auth-and-access-control.md](auth-and-access-control.md) → [API Documentation.md](API%20Documentation.md) → [Database Design.md](Database%20Design.md) §9 |
 | **Backend engineer** | [Architecture.md](Architecture.md) → [auth-and-access-control.md](auth-and-access-control.md) → [TDD.md](TDD.md) → [Database Design.md](Database%20Design.md) → [Source Code Documentation.md](Source%20Code%20Documentation.md) |
-| **ML / retrieval engineer** | [TDD.md](TDD.md) §4.2–4.3 → [SRS.md](SRS.md) NFR-02 → [TESTING.md](TESTING.md) → [WBS.md](WBS.md) §3–5 |
+| **ML / retrieval engineer** | [TDD.md](TDD.md) §4.2–4.3 → [SRS.md](SRS.md) NFR-02 → [TESTING.md](TESTING.md) → [WBS.md](WBS.md) (`2.0`–`5.0`) |
 | **Platform / SRE** | [SyRS.md](SyRS.md) → [OPERATIONS.md](OPERATIONS.md) → [Architecture.md](Architecture.md) §3.1 |
 | **Security / compliance** | [auth-and-access-control.md](auth-and-access-control.md) → [THREAT-MODEL.md](THREAT-MODEL.md) → [DATA-PRIVACY.md](DATA-PRIVACY.md) → [SRS.md](SRS.md) FR-08/FR-09/NFR-03/NFR-06 → [SECURITY.md](../SECURITY.md) |
 | **Delivery / PM** | [WBS.md](WBS.md) → [TRACEABILITY.md](TRACEABILITY.md) → [SRS.md](SRS.md) |
@@ -109,9 +116,10 @@ These rules are enforced by `scripts/check-docs.ps1` in CI where marked **[check
    `docs/adr/NNNN-*.md` file is listed in [adr/README.md](adr/README.md).
 6. **[checked] Single schema of record (`ADR-0003`).** `CREATE TABLE` is permitted only inside
    [Database Design.md](Database%20Design.md).
-7. **[checked] Environment contract parity.** Every variable defined in
+7. **[checked] Two-way environment contract parity.** Every variable defined in
    [.env.example](../.env.example) is documented in
-   [Source Code Documentation.md](Source%20Code%20Documentation.md) §6.3.
+   [Source Code Documentation.md](Source%20Code%20Documentation.md) §6.3, and every variable
+   listed in §6.3 exists in [.env.example](../.env.example).
 8. **No duplicate facts.** See the ownership matrix in §2. Cross-link instead of restating.
 9. **No conversational text.** Documents are specifications. Do not ship session transcripts,
    unanswered questions as body prose, or references to UI artifacts that do not exist in
@@ -126,8 +134,8 @@ These rules are enforced by `scripts/check-docs.ps1` in CI where marked **[check
 pwsh -File scripts/check-docs.ps1
 ```
 
-Runs offline with the PowerShell standard library only and fails the build on any of the five
-checked rules above. It runs on every change under `docs/` via
+Runs offline with the PowerShell standard library only and fails the build on any of the seven
+checked rules above. It runs on every change under `docs/`, `*.md`, or `.env.example` via
 [.github/workflows/docs.yml](../.github/workflows/docs.yml).
 
 ---
@@ -160,7 +168,7 @@ Tracked openly so they are not mistaken for completeness:
 | **Detailed UI/UX wireframes** | Frontend stack and Playwright/axe tier are fixed by [ADR-0014](adr/0014-frontend-spa-architecture.md); high-fidelity screen wireframes (Auth, Upload/Sharing, `UI-01`–`UI-06`, Admin Console) need sign-off before Sprint 5 | Frontend |
 | **Machine-readable `openapi.yaml`** | API contract is prose; blocks codegen and contract tests (DoR for Sprint 1) | Backend |
 | **Ontology versioning** | `ONTOLOGY_VERSION` gates backfills; `ontology.yaml` schema needed before Sprint 1 | ML |
-| **Prompt registry contract** | `prompts/` YAML-to-Langfuse sync rule needed before Sprint 2 | ML |
+| **Prompt registry contract** | `prompts/` YAML-to-Langfuse sync rule scheduled in Sprint 0 (`1.2.6`) | ML |
 | **Cost model** | NFR-05 caps spend and `eval_runs.total_cost_usd` logs it; `$/query` target model still needed (`1.1.2`) | Product/FinOps |
 
 ---

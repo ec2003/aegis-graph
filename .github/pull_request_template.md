@@ -27,7 +27,9 @@
 ## Checklist
 
 - [ ] Owning documentation updated in this PR (or explicit `no doc impact` stated above)
+- [ ] `Last reviewed` updated on modified normative docs and ADR index updated if an ADR was added/amended
 - [ ] `CHANGELOG.md` updated under `Unreleased` (if user-visible or normative)
 - [ ] `pwsh -File scripts/check-docs.ps1` prints `check-docs: PASS`
 - [ ] No security invariant (`SECURITY.md` I-1…I-10) weakened; no secrets or PII in diff/fixtures
+- [ ] Privacy-by-design check ([`docs/DATA-PRIVACY.md`](docs/DATA-PRIVACY.md) §7) satisfied for any C2/C3 change
 - [ ] Change is covered by a test that fails if reverted (or gap stated plainly above)

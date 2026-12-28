@@ -46,8 +46,10 @@ Full component, request-flow and lifecycle diagrams:
 [`docs/Architecture.md`](docs/Architecture.md). Store ownership is fixed by
 [ADR-0001](docs/adr/0001-hybrid-multi-store-architecture.md).
 
-**Stack:** Python 3.12 · FastAPI · LangGraph · Docling · PostgreSQL 16 · Neo4j 5.20 ·
-DuckDB · S3/MinIO · Redis Stack/Valkey · Celery · Langfuse.
+**Stack:** Python 3.12 · FastAPI · LangGraph · React 19 + TypeScript + Vite · Docling ·
+ClamAV · `rag-ml-inference` (DeBERTa NLI · `bge-reranker-v2-m3` · Presidio NER) ·
+PostgreSQL 16 · Neo4j 5.20 · DuckDB · S3/MinIO · Redis Stack/Valkey (split Cache/Broker & Auth) ·
+Celery · Langfuse.
 
 ---
 
@@ -79,10 +81,12 @@ single-source-of-truth matrix.
 pwsh -File scripts/check-docs.ps1
 ```
 
-Offline, standard-library only. Fails on leaked Markdown escapes, unbalanced code fences,
-broken relative links, a document missing from the index, or a missing document-control banner.
-It exists because the v1.0 baseline shipped 668 leaked escapes, zero SQL code fences and no
-cross-links at all.
+Offline, standard-library only (7 checks). Fails on leaked Markdown escapes, unbalanced code
+fences or missing language tags, broken relative file/`#anchor` links, docs/ADRs missing from
+their index, missing document-control banners or non-kebab-case new filenames, `CREATE TABLE`
+outside `Database Design.md` (`ADR-0003`), or two-way `.env.example` ↔ `Source Code Documentation.md`
+§6.3 drift. It exists because the v1.0 baseline shipped 668 leaked escapes, zero SQL code fences
+and no cross-links at all.
 
 ---
 
@@ -97,14 +101,17 @@ aegis-graph/
 ├── CHANGELOG.md               # released changes (Keep a Changelog)
 ├── CODE_OF_CONDUCT.md
 ├── pyproject.toml             # uv_build package & dev tooling config
+├── .python-version            # pinned Python 3.12
 ├── .editorconfig              # whitespace/indent rules
 ├── .markdownlint.json         # Markdown style rules
 ├── .env.example               # the authoritative executable environment contract
 ├── docs/                      # the specification set (see docs/README.md)
 │   └── adr/                   # architecture decision records (0001–0014)
-├── .github/workflows/         # docs.yml — documentation integrity gate
+├── .github/
+│   ├── pull_request_template.md # PR checklist & verification template
+│   └── workflows/             # docs.yml — documentation integrity gate
 ├── scripts/
-│   └── check-docs.ps1         # documentation integrity gate (8 checks)
+│   └── check-docs.ps1         # documentation integrity gate (7 checks)
 └── src/aegis_graph/           # placeholder package (nothing implemented)
 ```
 
@@ -121,14 +128,15 @@ created. That gap is deliberate and tracked in the roadmap below.
 | :--- | :--- | :--- |
 | Design baseline v1.0 | **Done** | This documentation suite |
 | Scaffolding: target layout, CI, containers, local compose & DoR contracts | Not started | [WBS Sprint 0 (`1.2.5`, `1.2.6`)](docs/WBS.md) |
-| Vertical slice: auth/ingest → quarantine/PII vault → hybrid index → single-hop Q&A + baseline evals | Not started | [WBS Sprints 1–3](docs/WBS.md) |
-| Multi-hop planner/verifier, DuckDB SQL sandbox & runtime caching | Not started | [WBS Sprint 4](docs/WBS.md) |
-| Citation lock, NLI audit, Tier-3 Ragas CI gate & Verification UI | Not started | [WBS Sprint 5](docs/WBS.md) |
-| Admin console UI, load benchmarks & pre-release security red-teaming | Not started | [WBS Sprint 6](docs/WBS.md) |
+| Vertical slice: auth, `rag-ml-inference`, ingest/PII vault, hybrid index & ACLs | Not started | [WBS Sprints 1–2](docs/WBS.md) |
+| Multi-hop planner/verifier, checkpoints, DuckDB SQL sandbox, citation lock & sanitizer | Not started | [WBS Sprints 3–4](docs/WBS.md) |
+| Q&A SSE API, feedback/DSAR governance & Tier-3 Ragas CI gate | Not started | [WBS Sprint 5](docs/WBS.md) |
+| Verification & Admin Console SPA (`apps/web`), load benchmarks & red-teaming | Not started | [WBS Sprint 6](docs/WBS.md) |
 | Compliance/DR drills, red-team remediation, canary rollout & sign-off | Not started | [WBS Sprint 7](docs/WBS.md) |
 
-Known documentation gaps — no tutorial, no `openapi.yaml`, no UI specification, no
-eval-dataset schema — are listed in
+Known documentation gaps — no tutorial/quick start, high-fidelity UI wireframes,
+machine-readable `openapi.yaml`, `ontology.yaml` schema, prompt registry sync contract, and
+`$/query` cost model — are listed in
 [`docs/README.md` §6](docs/README.md#6-known-documentation-gaps).
 
 ---

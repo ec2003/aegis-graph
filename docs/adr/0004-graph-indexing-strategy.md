@@ -1,6 +1,6 @@
 # 0004. Graph indexing: vector + BM25 + PPR, with Leiden summaries opt-in
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — async `queue_fast` `:CommunitySummary` builds + `corpus_epoch` & caller `$denied_doc_ids` filtering)
 - **Date:** 2026-12-07
 - **Deciders:** ML, Platform Engineering
 - **Affects:** [SRS.md](../SRS.md) FR-03/FR-07, [TDD.md](../TDD.md) §4.3, [WBS.md](../WBS.md) 2.3
@@ -14,8 +14,8 @@ cluster). [SRS.md](../SRS.md) FR-03 meanwhile promised "Global/HippoRAG retrieva
 [Database Design.md](../Database%20Design.md) reserved a `CommunitySummary` node type, so both
 were half-specified.
 
-These strategies have different cost profiles: community summaries cost LLM tokens *once per
-corpus mutation*, which is brutal for a system whose headline feature is frequent document
+These strategies have different cost profiles: community summaries cost LLM tokens _once per
+corpus mutation_, which is brutal for a system whose headline feature is frequent document
 updates and O(1) cache invalidation.
 
 ## Decision
@@ -27,9 +27,13 @@ updates and O(1) cache invalidation.
    cost scales with extraction, not with corpus size × summary depth.
 3. **Leiden community summaries are an opt-in per-tenant mode**, enabled only when a tenant's
    query mix is dominated by global/thematic questions. When enabled, summaries are stored as
-   `:CommunitySummary` and invalidated by `corpus_epoch` exactly like every other cache tier.
-4. **LazyGraphRAG-style deferred summarisation is the implementation technique for (3)** — a
-   summary is computed on first demand and cached, never eagerly for the whole graph.
+   `:CommunitySummary` nodes carrying `corpus_epoch` and `source_doc_ids`, invalidated by
+   `corpus_epoch` exactly like every other cache tier, and excluded at query time whenever any
+   `source_doc_id` is explicitly denied for the caller (`NONE(d IN cs.source_doc_ids WHERE d IN $denied_doc_ids)`).
+4. **LazyGraphRAG-style deferred summarisation runs asynchronously on Celery `queue_fast`** —
+   on a `global_thematic` cache miss, `rag-api` enqueues a background `queue_fast` summary build
+   and falls back to live ACL-filtered PPR/multi-hop for the current turn, preserving
+   [ADR-0002](0002-queue-and-cross-store-propagation.md)'s ban on request-handler Neo4j writes.
 
 ## Consequences
 

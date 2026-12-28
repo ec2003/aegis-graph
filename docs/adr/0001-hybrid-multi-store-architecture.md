@@ -1,6 +1,6 @@
 # 0001. Hybrid multi-store architecture and store ownership
 
-- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — splits persistent `noeviction` auth-state Redis from ephemeral cache Redis)
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — splits persistent `noeviction` auth-state Redis from `volatile-lru` cache/broker Redis and specifies per-tenant Neo4j vector indexes)
 - **Date:** 2026-12-07
 - **Deciders:** Platform Engineering, Data
 - **Affects:** [Architecture.md](../Architecture.md), [TDD.md](../TDD.md), [Database Design.md](../Database%20Design.md), [SyRS.md](../SyRS.md)
@@ -30,7 +30,7 @@ We will run four stores with **non-overlapping ownership**:
 
 Consequently:
 
-- **Dense passage vectors are indexed in Neo4j** (`:Passage.embedding`), addressed from
+- **Dense passage vectors are indexed in Neo4j** (`:Passage.embedding`) using per-tenant vector indexes (`passage_vec_<tenant_short_id>` provisioned per tenant with bounded `3×` oversampling and PostgreSQL BM25 fallback to prevent multi-tenant recall starvation), addressed from
   Postgres by `document_chunks.vector_store_id`. `pgvector` is **not** used.
 - **BM25 lexical search is PostgreSQL full-text search** (`document_chunks.search_tsv`,
   GIN-indexed). Neo4j holds no lexical index.

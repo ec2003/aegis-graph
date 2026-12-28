@@ -121,7 +121,7 @@ A PR that changes behaviour without changing its document is rejected.
 
 ## 5. Test tiers
 
-The four tiers are specified in [`docs/TDD.md`](docs/TDD.md) §4.4 and operationalised in
+The five tiers are specified in [`docs/TDD.md`](docs/TDD.md) §4.4 and operationalised in
 [`docs/TESTING.md`](docs/TESTING.md). Summary of what a PR must satisfy:
 
 | Tier | Trigger | Budget |

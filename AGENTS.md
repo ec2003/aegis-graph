@@ -2,11 +2,11 @@
 
 Operational contract for coding agents. Humans should read [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-> **Authority & State.** [`docs/`](docs/README.md) is authoritative and wins any conflict with this file. Baseline is **design v1.0** (`src/aegis_graph/__init__.py` is a placeholder). Unimplemented `[spec]` checks in [`docs/TESTING.md`](docs/TESTING.md) do not run yet — state plainly that they did not run, never report them as passing, and add them below only once working.
+> **Authority & State.** [`docs/`](docs/README.md) is authoritative and wins any conflict with this file. Baseline is **design v1.0** (`src/aegis_graph/__init__.py` is a placeholder). Unimplemented target-state checks in [`docs/TESTING.md`](docs/TESTING.md) do not run yet — state plainly that they did not run, never report them as passing, and add them below only once working.
 
 ## 1. Environment & working commands
 
-- **Python 3.12 via `uv` only** (`.python-version`); never invoke bare `python`, `pip`, or `virtualenv`. Copy `.env.example` to `.env` (gitignored); `.env.example` is authoritative for variable names.
+- **Python 3.12 via `uv` only** (`.python-version`); never invoke bare `python`, `pip`, or `virtualenv`. Frontend (`apps/web/`, once scaffolded) uses `pnpm`. Copy `.env.example` to `.env` (gitignored); `.env.example` is authoritative for variable names.
 - **Formatting & naming:** follow [`.editorconfig`](.editorconfig) and [`.markdownlint.json`](.markdownlint.json) (`_underscore_` italics, backtick fences, Markdown keeps trailing spaces). Name new files kebab-case; percent-encode grandfathered spaced links.
 - **Runnable commands today** (no external services needed):
   - `uv sync` — create/update `.venv` (re-run after `pyproject.toml` changes)
@@ -26,7 +26,7 @@ Full repo policy lives in [`CONTRIBUTING.md`](CONTRIBUTING.md) §3–§4. Execut
   - **Scopes:** `api`, `ml-inference`, `worker`, `web`, `core`, `agent`, `retrievers`, `cache`, `security`, `auth`, `observability`, `cli`, `db`, `docs`.
 - **Syncing:** Rebase unpushed branches onto `origin/main`. On an already-pushed PR branch, merge `origin/main` into the branch (never force-push or rewrite pushed history; PRs squash-merge onto `main`).
 - **Tiered autonomy (push & PR):**
-  - **Sensitive — ask the user before `git push` or `gh pr create`:** `SECURITY.md`, `docs/adr/`, normative specs (`SRS.md`, `Database Design.md`, `API Documentation.md`, `auth-and-access-control.md`, `THREAT-MODEL.md`, `DATA-PRIVACY.md`), `packages/core/{security,retrievers,observability,db,agent}/`, `apps/{api,ml-inference,worker}/` auth/core logic, `.env.example`, `pyproject.toml`, `uv.lock`, `.github/workflows/`, `AGENTS.md`, or any file deletion.
+  - **Sensitive — ask the user before `git push` or `gh pr create`:** `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `scripts/check-docs.ps1`, `docs/adr/`, normative specs (`SRS.md`, `SyRS.md`, `TDD.md`, `OPERATIONS.md`, `Database Design.md`, `API Documentation.md`, `auth-and-access-control.md`, `THREAT-MODEL.md`, `DATA-PRIVACY.md`), `packages/core/{security,retrievers,observability,db,agent,cache,cli}/`, `packages/core/config.py`, `apps/{api,ml-inference,worker}/` auth/core logic, `.env.example`, `pyproject.toml`, `uv.lock`, `.github/workflows/`, or any file deletion.
   - **Routine — autonomous commit, push, and PR:** `apps/web/`, non-normative docs, unit tests/fixtures, and UI styling. Run applicable fast local checks (`check-docs.ps1`, `ruff`, unit tests) first, then push the branch and open a PR using [`.github/pull_request_template.md`](.github/pull_request_template.md).
 - **Merge & cleanup:** Humans always merge PRs into `main` (never push to `main` or run `gh pr merge`). After human merge, fast-forward local `main` (`git pull --ff-only`) and delete merged local branches (`git branch -d`).
 
@@ -45,9 +45,10 @@ Read the owning document before editing its area:
 | :--- | :--- |
 | Any doc, fact ownership, or new `docs/*.md` | [`docs/README.md`](docs/README.md) (index, SSOT matrix, banner rules) |
 | Git policy, DoR/DoD, PR review rules | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
-| Auth, roles, ACLs, security invariants | [`SECURITY.md`](SECURITY.md), [`docs/auth-and-access-control.md`](docs/auth-and-access-control.md) |
+| Auth, roles, ACLs, security invariants, privacy | [`SECURITY.md`](SECURITY.md), [`docs/auth-and-access-control.md`](docs/auth-and-access-control.md), [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md), [`docs/DATA-PRIVACY.md`](docs/DATA-PRIVACY.md) |
 | Database schema, RLS, migrations | [`docs/Database Design.md`](docs/Database%20Design.md) (only file with `CREATE TABLE`) |
 | HTTP/SSE contracts, error codes | [`docs/API Documentation.md`](docs/API%20Documentation.md) |
+| Runtime mechanics, infra sizing, ops runbooks | [`docs/TDD.md`](docs/TDD.md), [`docs/SyRS.md`](docs/SyRS.md), [`docs/OPERATIONS.md`](docs/OPERATIONS.md) |
 | Target layout, module contracts, env vars | [`docs/Source Code Documentation.md`](docs/Source%20Code%20Documentation.md), [`.env.example`](.env.example) |
 | Requirements, NFR thresholds, WBS | [`docs/SRS.md`](docs/SRS.md), [`docs/WBS.md`](docs/WBS.md), [`docs/TRACEABILITY.md`](docs/TRACEABILITY.md) |
 | Test tiers, coverage, evals, fixtures | [`docs/TESTING.md`](docs/TESTING.md) |

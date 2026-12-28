@@ -1,6 +1,6 @@
 # 0002. Celery + Redis queues with a Postgres transactional outbox
 
-- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — handler-side Redis carve-out for `REDIS_AUTH_URL` revocation/lockout/OIDC state & SSE streams, plus `ACL_CHANGED` outbox event)
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — moves DeBERTa NLI to synchronous `rag-ml-inference`, adds handler-side Redis carve-out for `REDIS_AUTH_URL` revocation/lockout/OIDC state & SSE streams, adds `ACL_CHANGED` outbox event, and routes async `:CommunitySummary` builds to `queue_fast`)
 - **Date:** 2026-12-07
 - **Deciders:** Platform Engineering
 - **Affects:** [SyRS.md](../SyRS.md), [Source Code Documentation.md](../Source%20Code%20Documentation.md), [Database Design.md](../Database%20Design.md), [TDD.md](../TDD.md)
@@ -19,9 +19,9 @@ being conflated.
 
 ## Decision
 
-1. **Long-running asynchronous work runs on Celery with Redis as broker**, split into two
-   bulkheads: `queue_heavy` (Docling, VLM captioning, DeBERTa, embeddings) and `queue_fast`
-   (quarantine, outbox relay, reconciler, cache warming). Workers use warm shutdown
+1. **Long-running asynchronous work runs on Celery with Redis (`volatile-lru`, TTL-less broker keys) as broker**, split into two
+   bulkheads: `queue_heavy` (Docling, VLM captioning, embeddings; synchronous DeBERTa NLI moved to `rag-ml-inference` per [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md)) and `queue_fast`
+   (quarantine, outbox relay, reconciler, async `:CommunitySummary` builds, cache warming). Workers use warm shutdown
    (`acks_late=true`, `task_reject_on_worker_lost=true`).
 2. **Cross-store consistency is not a queue concern.** Any mutation of the document model
    writes `transactional_outbox` in the _same_ ACID transaction as the `documents` /

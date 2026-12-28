@@ -1,6 +1,6 @@
 # Glossary & Ubiquitous Language
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-27
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28
 
 Every domain term used normatively by the suite, defined once. If a document needs a term
 that is not here, add it here first. See [README.md](README.md) for the index.
@@ -30,23 +30,27 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | Term | Definition |
 | :--- | :--- |
 | **FR / NFR** | Functional requirement / non-functional requirement. Numbered `FR-01`, `NFR-01` in [SRS.md](SRS.md). |
-| **NR / UI** | Negative requirement (`NR-01`–`NR-06`, explicit prohibited behaviours) / user interface requirement (`UI-01`–`UI-06`, verification UI contracts). Owned by [SRS.md](SRS.md) §3 and §5.1. |
-| **Acceptance criterion** | A testable condition that proves a requirement or deliverable is met. System-level `AC-FR-*` / `AC-NFR-*` criteria are owned by [SRS.md](SRS.md) §7.2; work-package deliverable acceptance is owned by [WBS.md](WBS.md). |
-| **Degradation tier** | The quality level a response was produced at after a fallback on the **degradation ladder** fired. Enum owned by [TDD.md](TDD.md) §4.3: `none` → `vector_bm25` → `bm25`. |
+| **NR / UI** | Negative requirement (`NR-01`–`NR-06`, explicit prohibited behaviours) / user interface requirement (`UI-01`–`UI-10`, end-user, verification, and admin UI contracts). Owned by [SRS.md](SRS.md) §3 and §5.1. |
+| **Acceptance criterion** | A testable condition that proves a requirement or deliverable is met. System-level `AC-FR-*`, `AC-NR`, and `AC-NFR-*` criteria are owned by [SRS.md](SRS.md) §7.2; work-package deliverable acceptance is owned by [WBS.md](WBS.md). |
+| **Degradation tier** | The quality level a response was produced at after a fallback on the **degradation ladder** fired. Enum owned by [Database Design.md](Database%20Design.md) §9 (`none` → `vector_bm25` → `bm25`; fallback mechanics in [TDD.md](TDD.md) §4.3). |
 | **Release gate** | A CI threshold that blocks merge. Thresholds owned by [SRS.md](SRS.md) NFR-02. |
 
 ## 3. Ingestion & data
 
 | Term | Definition |
 | :--- | :--- |
-| **Corpus epoch** | A per-tenant monotonic integer in Redis, incremented atomically on every mutation that invalidates cache. Any cache key containing the epoch is implicitly invalidated in O(1) on bump. |
+| **Corpus epoch** | A per-tenant monotonic integer seeded from `tenant_settings.corpus_epoch` and cached in `REDIS_URL` (`volatile-lru`, no TTL), incremented atomically on every document or ACL mutation. Cache writes bind to a pre-retrieval `retrieval_epoch` snapshot so any key containing an older epoch is implicitly invalidated in O(1) on bump. |
 | **Write-then-retract** | The safe update order: fully index the new version, _then_ remove the old version's references. Prevents a window where the document is unanswerable. |
 | **Reference-counted delete** | A graph node or shared vault/cache entry is deleted only when its referencing version set becomes empty; several documents or versions may share an entity or token. |
 | **Soft-delete grace** | Standard document deletion removes user access, clears Neo4j projections, and bumps `corpus_epoch` immediately while retaining S3 objects and `artifact_cache` for 30 days so authorized byte-identical re-uploads restore without re-parsing (mitigating delete-and-reupload DDoS). **(ADR)** |
 | **Tombstone erasure** | Formal single-document GDPR erasure that purges S3 `VersionId`s, Neo4j, and unreferenced `pii_vault_mappings`/`artifact_cache` while scrubbing chunk/table/quote text to `[ERASED]` in place so 7-year citation audit lineage remains intact. **(ADR)** |
 | **Quarantine (`quarantined`)** | The pre-parse gate (magic-byte check, ZIP/XML decompression-ratio ceiling, ClamAV scan). `quarantined` denotes a file **rejected** by security checks; `quarantine_passed` denotes clearance for parsing. |
 | **Entity relation** | A canonical bi-temporal subject–predicate–object triple stored in PostgreSQL and projected per-document to Neo4j `:RELATES_TO`. |
-| **Artifact cache (Layer 1)** | Content-addressed storage of expensive parse artifacts, keyed `sha256(content + model_version)` within `tenant_id`. Lets a re-ingest skip Docling/VLM work. |
+| **Artifact cache (Layer 1)** | Content-addressed PostgreSQL storage (`artifact_cache` / `artifact_cache_refs`) of expensive parse artifacts, keyed `sha256(content + model_version)` within `tenant_id`. Lets a re-ingest skip Docling/VLM work. |
+| **Tool micro-cache (Layer 2)** | Short-TTL deterministic retrieval tool result cache in `REDIS_URL` (`volatile-lru`) keyed by `(tenant_id, effective_principal_scope_hash, corpus_epoch, tool_args_hash)` ([TDD.md](TDD.md) §4.1C). |
+| **KV-prefix cache (Layer 3)** | Provider-side prompt-prefix KV reuse achieved by ordering stable system rules, tool schemas, and ontology ahead of dynamic evidence and user turns ([TDD.md](TDD.md) §4.1C). |
+| **Semantic response cache (Layer 4)** | HNSW vector response cache in `REDIS_URL` (`volatile-lru`, strict TTL) keyed by `(tenant_id, effective_principal_scope_hash, corpus_epoch, mode, masked_query_vec)` storing PII-masked answers only, guarded by numeric/entity collision checks and ACL/audit re-verification on hit ([TDD.md](TDD.md) §4.1C). |
+| **`effective_principal_scope_hash`** | Deterministic digest of a caller's sorted `effective_principal_ids` used to namespace Layer 2 and Layer 4 caches so two same-role users in the same tenant with different ACLs never share cached outputs ([TDD.md](TDD.md) §4.1C, [ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md)). **(ADR)** |
 | **Contextual Retrieval** | Prepending a short LLM-written situational prefix to each chunk so it is retrievable without its parent context. |
 | **Parent-child chunking** | Retrieve a small child chunk for precision, expand to its section-bounded parent passage for context (sizing owned by [TDD.md](TDD.md) §4.2). |
 | **bbox** | Bounding box. `[x0, y0, x1, y1]` page coordinates that let the UI highlight the exact source region of a citation. |
@@ -88,8 +92,9 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **KV prefix caching** | Reusing the model's attention cache for a stable prompt prefix (system rules, tool schemas, ontology) across agent iterations. |
 | **Matryoshka embeddings** | Embeddings whose first _n_ dimensions are themselves a valid lower-dimensional embedding (truncated to 1,024 dims per [ADR-0005](adr/0005-model-pinning-and-provider-policy.md)). |
 | **Denial of wallet** | An attack or bug that burns LLM spend. Mitigated by hard `max_iterations` / `max_total_tokens` / `max_tool_calls` ceilings. |
-| **LLMGateway** | The sole internal interface for external LLM, VLM, embedding, and reranker calls, enforcing immutable pinned model roles, ZDR headers, PII masking, rate limits, and spend accounting. **(ADR)** |
-| **Inference service (`rag-ml-inference`)** | Dedicated stateless internal ML RPC tier hosting DeBERTa NLI, `bge-reranker-v2-m3`, and Presidio NER so `rag-api` stays lightweight with zero ML weights. **(ADR)** |
+| **LLMGateway** | The sole internal interface for external LLM, VLM, and embedding calls, enforcing immutable pinned model roles, ZDR headers, PII masking, rate limits, and spend accounting (reranking runs locally on `rag-ml-inference`). **(ADR)** |
+| **Inference service (`rag-ml-inference`)** | Dedicated stateless internal FastAPI HTTP/JSON ML RPC tier hosting DeBERTa NLI, `bge-reranker-v2-m3`, and Presidio NER so `rag-api` stays lightweight with zero ML weights and `rag-worker-ingest` shares a single pinned NER model owner. **(ADR)** |
+| **SSE / `Last-Event-ID`** | Server-Sent Events (`text/event-stream`) streaming protocol for `POST /v1/chat/sessions/{id}/query` backed by tenant-scoped `REDIS_URL` resume streams (`300 s` TTL, PII-masked frames only); reconnecting with `Last-Event-ID: {turn_id}:{seq}` performs a replay-only short-circuit without creating a new turn (returning `SSE_STREAM_EXPIRED` if evicted) ([API Documentation.md](API%20Documentation.md) §5.4). |
 
 ## 5. Security & compliance
 
@@ -114,6 +119,10 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **SSRF** | Server-Side Request Forgery. Mitigated by egress allowlisting, OIDC URL validation, and DuckDB `enable_external_access = false`. |
 | **PII vault** | Presidio masks PII locally into BM25-safe deterministic per-tenant `HMAC-SHA256` tokens (`PII_<TYPE>_<hash8>`) and stores the KMS-encrypted mapping per tenant in PostgreSQL (`pii_vault_mappings`), so raw PII never leaves the trust boundary for PII-vault-enabled / HIPAA tenants. **(ADR)** |
 | **W3C `trace_id`** | Canonical 32-lowercase-hex W3C Trace Context identifier minted at `rag-api` and propagated across HTTP responses, Application Logs, `security_audit_logs`, Celery, `transactional_outbox`, OTel, and Langfuse. **(ADR)** |
+| **Data classification (`C0`–`C4`)** | Five-tier confidentiality scale owned by [DATA-PRIVACY.md](DATA-PRIVACY.md) §1: `C0` Public, `C1` Internal operational metadata safe for logs/traces, `C2` Confidential tenant corpus/answers, `C3` Restricted secrets/credentials/raw PII, and `C4` Regulated HIPAA/PHI tenant profile. |
+| **DSAR** | Data Subject Access Request — GDPR export (`POST /v1/admin/dsar/export`) and erasure (`POST /v1/admin/dsar/erase` for `document` or `user` scope, tracked via `dsar_jobs` and `GET /v1/admin/dsar/jobs/{job_id}`; tenant-wide erasure runs strictly out-of-band via `aegis-admin tenant erase`), owned by [DATA-PRIVACY.md](DATA-PRIVACY.md) §4–§5. |
+| **WORM / `AUDIT_KMS_KEY_ID`** | Write-Once-Read-Many immutable S3 Object Lock storage for 7-year `security_audit_logs` archives encrypted under the separate platform-owned `AUDIT_KMS_KEY_ID` so tenant KMS key destruction never invalidates compliance audit records ([ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md), [DATA-PRIVACY.md](DATA-PRIVACY.md) §3). **(ADR)** |
+| **Split Redis (`REDIS_URL` vs `REDIS_AUTH_URL`)** | Two physically isolated Redis/Valkey instances: `REDIS_URL` (`volatile-lru`, strict TTLs on Layer 2/4 caches & SSE streams; no TTL on `corpus_epoch` & Celery queues) for ephemeral runtime/cache state, and `REDIS_AUTH_URL` (`noeviction` + AOF) for fail-closed JWT/session/tenant revocation (`auth:revoked:*`), login lockouts, and OIDC PKCE state ([ADR-0013](adr/0013-synchronous-ml-inference-and-auth-redis-topology.md), [SyRS.md](SyRS.md) §2.1). **(ADR)** |
 
 ## 6. Operations
 
@@ -123,10 +132,10 @@ Terms marked **(ADR)** have a binding decision recorded in [adr/](adr/README.md)
 | **Bulkhead** | Separate worker queues/pools so one tenant's heavy batch cannot starve another's. |
 | **Warm shutdown** | On SIGTERM, stop accepting work but finish in-flight tasks before exiting, so no job is half-applied. |
 | **Canary** | A small-percentage rollout monitored against live metrics with automatic rollback. |
-| **Ragas** | The RAG evaluation framework supplying faithfulness / answer-relevance / context-precision metrics. |
+| **Ragas** | The RAG evaluation framework supplying `faithfulness`, `citation_precision`, `factual_correctness`, and `multi_hop_recall` metrics ([SRS.md](SRS.md) NFR-02, [TESTING.md](TESTING.md) §1). |
 | **Golden set** | A curated, labelled question set with expected evidence, used as the regression benchmark. Schema owned by [TESTING.md](TESTING.md). |
 | **Langfuse** | LLMOps platform: prompt registry, redacted traces, cost, eval runs, canary health. |
-| **Application Log** | Ephemeral, C1-only operational diagnostics emitted by `rag-api` and `rag-worker` as structured JSON to `stdout`, using static dotted event names, `tenant_id`, and W3C `trace_id` with zero C2/C3 or user-identity fields. **(ADR)** |
+| **Application Log** | Ephemeral, C1-only operational diagnostics emitted by `rag-api`, `rag-ml-inference`, `rag-worker-ingest`, and `rag-worker-outbox` as structured JSON to `stdout`, using static dotted event names, `tenant_id`, and W3C `trace_id` with zero C2/C3 or user-identity fields. **(ADR)** |
 | **Security Audit Record** | An append-only, tenant-RLS-enforced compliance row in PostgreSQL `security_audit_logs` (invariant I-9, 7-year retention + WORM export) recording authenticated security and governance actions fail-closed. **(ADR)** |
 | **Agent Trajectory** | Domain reasoning records persisted in PostgreSQL `qa_turns` and `agent_trace_steps` (plans, hops, tool calls, verification verdicts), subject to DSAR export and GDPR tombstoning. |
 | **Telemetry Trace** | Distributed OpenTelemetry spans and redacted Langfuse LLMOps traces unified under canonical W3C `trace_id`, exported asynchronously fail-open and dropped fail-closed on redactor failure. **(ADR)** |

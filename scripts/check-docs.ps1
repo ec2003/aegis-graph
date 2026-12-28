@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
 .SYNOPSIS
     Documentation integrity gate for the aegis-graph documentation suite.
@@ -15,8 +15,9 @@
       5. Document-control banners (**Status:**, **Owner:**, **Last reviewed:**) and kebab-case
          naming for newly added docs/*.md files.
       6. Single schema of record (ADR-0003): CREATE TABLE only in docs/Database Design.md.
-      7. Environment contract parity: every variable in .env.example appears in
-         docs/Source Code Documentation.md.
+      7. Two-way environment contract parity: every variable in .env.example appears in
+         docs/Source Code Documentation.md §6.3, and every variable listed in §6.3 exists
+         in .env.example.
 
     Exits 0 when clean, 1 when any check fails.
 
@@ -62,7 +63,8 @@ foreach ($f in $allFiles) {
             $h = $h -replace '`', ''
             $h = $h -replace '\[([^\]]+)\]\([^)]+\)', '$1'
             $h = $h -replace '\*\*|\*|__', ''
-            $slug = ($h.ToLower() -replace '[^\p{L}\p{Nd}\s-]', '' -replace '\s', '-')
+            $h = $h -replace '(^|\s)_([^_]+)_(?=\s|$)', '$1$2'
+            $slug = ($h.ToLower() -replace '[^\p{L}\p{Nd}\s_-]', '' -replace '\s', '-')
             if ($counts.ContainsKey($slug)) {
                 $counts[$slug]++
                 $anchors.Add("$slug-$($counts[$slug])") | Out-Null
@@ -130,7 +132,6 @@ foreach ($f in $allFiles) {
                 $targetFull = $f.FullName
             }
             else {
-                if ($path -notmatch '\.[A-Za-z0-9]+$' -and -not $path.EndsWith('/')) { continue }
                 $candidate = Join-Path $f.DirectoryName $path
                 if (-not (Test-Path -LiteralPath $candidate)) {
                     $failures.Add("${rel}:${lineNo}: broken relative link -> $target")
@@ -230,17 +231,43 @@ foreach ($f in @($docFiles + $adrFiles)) {
     }
 }
 
-# --- 7: .env.example <-> docs/Source Code Documentation.md parity ----------
+# --- 7: two-way .env.example <-> docs/Source Code Documentation.md §6.3 parity
 $envPath = Join-Path $repoRoot '.env.example'
 $srcDocPath = Join-Path $docsRoot 'Source Code Documentation.md'
 if ((Test-Path -LiteralPath $envPath) -and (Test-Path -LiteralPath $srcDocPath)) {
-    $srcDocText = Get-Content -LiteralPath $srcDocPath -Raw
+    $envVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($line in (Get-Content -LiteralPath $envPath)) {
         if ($line -match '^\s*([A-Z][A-Z0-9_]+)=') {
-            $varName = $matches[1]
-            if ($srcDocText -notmatch "\b$([regex]::Escape($varName))\b") {
-                $failures.Add(".env.example: variable '$varName' is not documented in docs/Source Code Documentation.md")
+            $envVars.Add($matches[1]) | Out-Null
+        }
+    }
+
+    $srcLines = Get-Content -LiteralPath $srcDocPath
+    $inSection63 = $false
+    $docVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in $srcLines) {
+        if ($line -match '^###\s+\*{0,2}6\.3\b') { $inSection63 = $true; continue }
+        if ($inSection63 -and $line -match '^#{1,3}\s+') { break }
+        if (-not $inSection63) { continue }
+        if ($line -match '^\|') {
+            $cells = $line.Split('|')
+            if ($cells.Count -ge 4 -and $cells[1].Trim() -notmatch '^(:?-+:?|Category|Group)$') {
+                $varCell = $cells[3]
+                foreach ($m in [regex]::Matches($varCell, '`([A-Z][A-Z0-9_]+)`')) {
+                    $docVars.Add($m.Groups[1].Value) | Out-Null
+                }
             }
+        }
+    }
+
+    foreach ($v in $envVars) {
+        if (-not $docVars.Contains($v)) {
+            $failures.Add(".env.example: variable '$v' is not documented in docs/Source Code Documentation.md §6.3")
+        }
+    }
+    foreach ($v in $docVars) {
+        if (-not $envVars.Contains($v)) {
+            $failures.Add("docs/Source Code Documentation.md §6.3: variable '$v' does not exist in .env.example")
         }
     }
 }

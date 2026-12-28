@@ -1,4 +1,4 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-27 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-000 (0 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28 · **Index:** [docs/README.md](README.md)
 >
 > This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
 
@@ -48,19 +48,22 @@ harness and canary release.
 
 ## 2. Document map
 
-Read [docs/README.md](README.md) for the full index, reading order by role, and the
-single-source-of-truth matrix. Summary of the normative documents:
+Read [docs/README.md](README.md) for the full index, reading order by role, supporting
+compliance/operations/testing documents, and the single-source-of-truth matrix. Summary of the
+core specification suite, distinguishing **Normative / Reference** specifications from
+**Explanation** documents:
 
-| # | Document | Owns |
-| :--- | :--- | :--- |
-| 1 | [SRS.md](SRS.md) | Requirements, thresholds, acceptance criteria |
-| 2 | [SyRS.md](SyRS.md) | Infrastructure, network boundaries, model registry, DR |
-| 3 | [Architecture.md](Architecture.md) | Component and flow diagrams |
-| 4 | [TDD.md](TDD.md) | Mechanism designs |
-| 5 | [API Documentation.md](API%20Documentation.md) | HTTP/SSE contract |
-| 6 | [Source Code Documentation.md](Source%20Code%20Documentation.md) | Layout and module contracts |
-| 7 | [Database Design.md](Database%20Design.md) | Schema of record |
-| 8 | [WBS.md](WBS.md) | Delivery plan |
+| # | Document | Type | Owns |
+| :--- | :--- | :--- | :--- |
+| 1 | [SRS.md](SRS.md) | Normative / Reference | Requirements (`FR`, `NR`, `NFR`, `UI`), thresholds, acceptance criteria |
+| 2 | [SyRS.md](SyRS.md) | Normative / Reference | Infrastructure, network boundaries, model registry, DR |
+| 3 | [Architecture.md](Architecture.md) | Explanation | Component and flow diagrams |
+| 4 | [TDD.md](TDD.md) | Explanation | Mechanism designs |
+| 5 | [API Documentation.md](API%20Documentation.md) | Normative / Reference | HTTP/SSE contract |
+| 6 | [Source Code Documentation.md](Source%20Code%20Documentation.md) | Normative / Reference | Layout, module contracts, runtime configuration |
+| 7 | [Database Design.md](Database%20Design.md) | Normative / Reference | Schema of record (42 tables, RLS, indexes, status enums) |
+| 8 | [WBS.md](WBS.md) | Normative / Reference | Delivery plan and sprint sequencing |
+| — | [auth-and-access-control.md](auth-and-access-control.md) | Normative / Reference | Endpoint RBAC matrix, 3-tier document ownership/accessibility, hybrid auth & offboarding lifecycle |
 
 ## 3. Decision register
 
@@ -87,8 +90,12 @@ to contradict these.**
 
 ## 4. What "done" means
 
-v1 is complete when every FR in [SRS.md](SRS.md) §3 has an acceptance criterion that passes, the
-NFR-02 gates hold in CI against the pinned models, and
+v1 is complete when every functional requirement (`FR-01`–`FR-09`) and negative requirement
+(`NR-01`–`NR-06`) in [SRS.md](SRS.md) §3 passes its acceptance and adversarial tests
+(`AC-FR-*`, `AC-NR`), every user interface requirement (`UI-01`–`UI-10`) in [SRS.md](SRS.md)
+§5.1 passes Playwright E2E and WCAG 2.1 AA (`axe-core`) checks, every non-functional requirement
+(`NFR-01`–`NFR-08`) in [SRS.md](SRS.md) §4 meets its CI, load, security, and operational gates
+(`AC-NFR-01`–`AC-NFR-08`, including `NFR-02` against the pinned models), and
 [TRACEABILITY.md](TRACEABILITY.md) contains no unresolved gap. Delivery sequencing is owned by
 [WBS.md](WBS.md).
 
