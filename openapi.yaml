@@ -1,0 +1,2858 @@
+openapi: 3.1.0
+info:
+  title: AegisGraph API
+  version: 1.0.0
+  summary: Enterprise hybrid Graph RAG and agentic analytics HTTP & SSE API
+  description: |
+    Machine-readable OpenAPI 3.1.0 specification matching `docs/API Documentation.md`,
+    `docs/auth-and-access-control.md`, and `docs/Database Design.md` §9.
+
+    Security invariants (see `SECURITY.md`):
+    - Authenticated routes accept only AegisGraph-minted asymmetric JWTs (`EdDSA` / `RS256`)
+      verified fail-closed against persistent `REDIS_AUTH_URL` revocation state (I-1).
+    - `tenant_id`, canonical `role`, and `effective_principal_ids` are resolved server-side into
+      a frozen `SecurityContext` and are never accepted from request inputs (I-1, I-2).
+    - Every response carries `X-Trace-Id` (32-hex W3C Trace Context) and `traceparent` (ADR-0011).
+    - Non-2xx responses and SSE `error` frames return RFC 9457 `application/problem+json`.
+  license:
+    name: Apache-2.0
+servers:
+  - url: https://api.aegisgraph.internal
+    description: Production API gateway (version segment `/v1` is part of every path)
+  - url: http://localhost:8000
+    description: Local development server
+security:
+  - BearerAuth: []
+tags:
+  - name: Auth
+    description: Hybrid local, break-glass, and per-tenant OIDC SSO authentication lifecycle
+  - name: Documents
+    description: Presigned uploads, lifecycle, downloads, ownership, accessibility, and ACLs
+  - name: Batches
+    description: Idempotent multi-document ingestion batch registration and polling
+  - name: Chat
+    description: Multi-turn chat sessions and Server-Sent Events (SSE) hybrid Q&A streaming
+  - name: Evidence
+    description: Verifiable provenance payloads (`pdf_passage`, `image_region`, `sql`, `graph_path`)
+  - name: Feedback
+    description: End-user turn and claim-level feedback submission
+  - name: Admin
+    description: Tenant-scoped `tenant_admin` governance, identity, groups, HITL ER, DSAR, and FinOps
+  - name: Health
+    description: Unauthenticated liveness, readiness, and internal Prometheus metrics probes
+
+paths:
+  # ===========================================================================
+  # Authentication & Registration
+  # ===========================================================================
+  /v1/auth/discovery:
+    get:
+      tags: [Auth]
+      operationId: getAuthDiscovery
+      summary: Public tenant authentication mode discovery
+      description: |
+        Returns tenant `auth_mode` and OIDC availability. Unknown or suspended tenant slugs
+        return an identical generic `{ "auth_mode": "local_only", "oidc_enabled": false }`
+        payload to prevent tenant-slug enumeration.
+      security: []
+      parameters:
+        - name: tenant_slug
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+      responses:
+        "200":
+          description: Auth discovery response
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            traceparent: { $ref: "#/components/headers/Traceparent" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthDiscoveryResponse"
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginLocal
+      summary: Local email and password login
+      description: |
+        Authenticates a local user with `(tenant_slug, email, password)`. Default browser mode
+        (`client_mode = cookie`) sets an `HttpOnly; Secure; SameSite=Lax` refresh cookie and
+        omits `refresh_token` from JSON. Non-browser clients passing `X-Aegis-Client-Mode: token`
+        receive JSON `refresh_token` and no `Set-Cookie`. Break-glass accounts are rejected with
+        uniform `401 INVALID_CREDENTIALS`.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ClientModeHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authentication succeeded
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            traceparent: { $ref: "#/components/headers/Traceparent" }
+            Set-Cookie:
+              description: "`aegis_refresh` HttpOnly cookie (browser cookie mode only)"
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/break-glass/login:
+    post:
+      tags: [Auth]
+      operationId: loginBreakGlass
+      summary: Dedicated time-boxed break-glass tenant_admin login
+      description: |
+        Authenticates operator-flagged break-glass `tenant_admin` accounts (`is_break_glass = true`
+        and unexpired `break_glass_expires_at`) under `oidc_only` or `hybrid` modes. Issues a
+        non-renewable 1 h access JWT (`expires_in_seconds <= 3600`, no refresh token or cookie)
+        and returns uniform `401 INVALID_CREDENTIALS` on any failure.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Break-glass login succeeded (non-renewable JWT)
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            traceparent: { $ref: "#/components/headers/Traceparent" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerInvitedUser
+      summary: Complete invite-only user registration
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: User registered and activated
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterResponse"
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate refresh token and mint fresh access JWT
+      description: |
+        Browser clients send the `aegis_refresh` HttpOnly cookie plus required `Origin` header
+        (`403 ORIGIN_FORBIDDEN` if missing or mismatched) and receive a rotated cookie without
+        `refresh_token` in JSON. Non-browser clients send `X-Aegis-Client-Mode: token` with a
+        JSON `refresh_token` body (cookie fallback strictly forbidden). Replay of a rotated token
+        revokes the entire `family_id` (`401 TOKEN_REVOKED`).
+      security:
+        - RefreshCookieAuth: []
+        - {}
+      parameters:
+        - $ref: "#/components/parameters/OriginHeader"
+        - $ref: "#/components/parameters/ClientModeHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+      responses:
+        "200":
+          description: Token rotated and access JWT minted
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            Set-Cookie:
+              description: Rotated `aegis_refresh` HttpOnly cookie (browser cookie mode only)
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutSession
+      summary: Revoke current auth session and immediately write Redis revocation
+      security:
+        - BearerAuth: []
+        - RefreshCookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/OriginHeader"
+        - $ref: "#/components/parameters/ClientModeHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LogoutRequest"
+      responses:
+        "204":
+          description: Session revoked and `jti`/`sid` written to `REDIS_AUTH_URL`
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/auth/logout-all:
+    post:
+      tags: [Auth]
+      operationId: logoutAllSessions
+      summary: Revoke all active caller sessions and bump principal revocation epoch
+      parameters:
+        - $ref: "#/components/parameters/OriginHeader"
+      responses:
+        "204":
+          description: All caller sessions revoked across devices
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Return authenticated caller profile, role, locale, groups, and auth_method
+      responses:
+        "200":
+          description: Authenticated caller profile
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthMeResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/auth/password/change:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change local password, clear must_rotate_password, and revoke other sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordChangeRequest"
+      responses:
+        "204":
+          description: Password updated and all other sessions revoked
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/auth/password/reset-request:
+    post:
+      tags: [Auth]
+      operationId: requestPasswordReset
+      summary: Anti-enumeration password reset request
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetRequest"
+      responses:
+        "202":
+          description: Accepted (uniform anti-enumeration response; suppresses break-glass accounts)
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/password/reset-confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmPasswordReset
+      summary: Consume single-use reset token, set password, clear lockout, and revoke all sessions
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetConfirmRequest"
+      responses:
+        "204":
+          description: Password reset completed and all sessions revoked
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/oidc/{tenant_slug}/login:
+    get:
+      tags: [Auth]
+      operationId: initiateOidcLogin
+      summary: Initiate OIDC Authorization Code + PKCE redirect
+      security: []
+      parameters:
+        - name: tenant_slug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: redirect_to
+          in: query
+          required: false
+          description: Allowlisted path under `FRONTEND_APP_URL`
+          schema: { type: string }
+      responses:
+        "302":
+          description: Redirect to SSRF-validated IdP `authorization_endpoint` with HttpOnly PKCE state cookie
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+            Set-Cookie:
+              schema: { type: string }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/oidc/{tenant_slug}/callback:
+    get:
+      tags: [Auth]
+      operationId: handleOidcCallback
+      summary: Complete OIDC callback, optional JIT sync, exchange for AegisGraph session, and redirect
+      security: []
+      parameters:
+        - name: tenant_slug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: code
+          in: query
+          required: true
+          schema: { type: string }
+        - name: state
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "302":
+          description: Redirect to allowlisted `FRONTEND_APP_URL` with HttpOnly `aegis_refresh` cookie
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+            Set-Cookie:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ===========================================================================
+  # Documents & ACLs
+  # ===========================================================================
+  /v1/documents/presign:
+    post:
+      tags: [Documents]
+      operationId: presignDocumentUpload
+      summary: Generate tenant-scoped 5-minute presigned S3 PUT URL
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentPresignRequest"
+      responses:
+        "201":
+          description: Presigned upload URL allocated
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentPresignResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/documents:
+    get:
+      tags: [Documents]
+      operationId: listDocuments
+      summary: List caller-readable documents (keyset paginated)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/DocumentStatus" }
+        - name: accessibility
+          in: query
+          schema: { $ref: "#/components/schemas/DocumentAccessibility" }
+        - name: owner_principal_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: batch_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: doc_type
+          in: query
+          schema: { $ref: "#/components/schemas/DocType" }
+      responses:
+        "200":
+          description: Paginated readable documents
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/documents/{document_id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentIdPath"
+    get:
+      tags: [Documents]
+      operationId: getDocument
+      summary: Fetch metadata and current version summary for a readable document
+      responses:
+        "200":
+          description: Document metadata
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Documents]
+      operationId: softDeleteDocument
+      summary: Soft-delete document (immediate invisibility + 30-day restore grace window)
+      responses:
+        "204":
+          description: Document soft-deleted and `DOC_DELETED` outbox event written
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/download:
+    get:
+      tags: [Documents]
+      operationId: downloadDocument
+      summary: Authorized raw document download (blocked if caller has any active section deny)
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+        - name: version_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Short-lived presigned download URL or raw binary stream
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [download_url, expires_in_seconds]
+                properties:
+                  download_url: { type: string, format: uri }
+                  expires_in_seconds: { type: integer, minimum: 1 }
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/assets/{asset_id}:
+    get:
+      tags: [Documents]
+      operationId: getDocumentAsset
+      summary: Download extracted evidence image crop (document and section read enforced)
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+        - name: asset_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Extracted asset image
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+            application/json:
+              schema:
+                type: object
+                required: [download_url, expires_in_seconds]
+                properties:
+                  download_url: { type: string, format: uri }
+                  expires_in_seconds: { type: integer, minimum: 1 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/sections:
+    get:
+      tags: [Documents]
+      operationId: listDocumentSections
+      summary: List active document sections for section-level deny management
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: version_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paginated document sections
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentSectionListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/accessibility:
+    patch:
+      tags: [Documents]
+      operationId: updateDocumentAccessibility
+      summary: Change 3-tier document accessibility (`private` | `restricted` | `tenant`)
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accessibility]
+              properties:
+                accessibility: { $ref: "#/components/schemas/DocumentAccessibility" }
+      responses:
+        "200":
+          description: Updated document metadata (`-> private` deletes existing allow ACLs)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/owner:
+    patch:
+      tags: [Documents]
+      operationId: transferDocumentOwner
+      summary: Transfer document ownership to an active analyst or tenant_admin
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_owner_principal_id]
+              properties:
+                new_owner_principal_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ownership transferred and `ACL_CHANGED` emitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/documents/{document_id}/acls:
+    parameters:
+      - $ref: "#/components/parameters/DocumentIdPath"
+    get:
+      tags: [Documents]
+      operationId: listDocumentAcls
+      summary: List document and section `resource_acls` entries
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: effect
+          in: query
+          schema: { $ref: "#/components/schemas/AclEffect" }
+        - name: permission
+          in: query
+          schema: { $ref: "#/components/schemas/AclPermission" }
+        - name: section_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: principal_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paginated ACL entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceAclListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [Documents]
+      operationId: upsertDocumentAcls
+      summary: Upsert document ACLs or section-level read-deny overrides
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertDocumentAclsRequest"
+      responses:
+        "200":
+          description: ACLs upserted and `ACL_CHANGED` emitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceAclListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/documents/{document_id}/acls/{acl_id}:
+    delete:
+      tags: [Documents]
+      operationId: revokeDocumentAcl
+      summary: Revoke a document or section ACL entry
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+        - name: acl_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: ACL revoked and `ACL_CHANGED` emitted
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/documents/{document_id}/reindex:
+    post:
+      tags: [Documents]
+      operationId: reindexDocument
+      summary: Re-parse via new `document_versions` row (`reindex_of_version_id`, write-then-retract)
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      responses:
+        "202":
+          description: Reindex version allocated and queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentReindexResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/documents/{document_id}/restore:
+    post:
+      tags: [Documents]
+      operationId: restoreDocument
+      summary: Restore a soft-deleted document within the 30-day grace window
+      parameters:
+        - $ref: "#/components/parameters/DocumentIdPath"
+      responses:
+        "200":
+          description: Document restored and `DOC_INDEXED` + `ACL_CHANGED` emitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ===========================================================================
+  # Batches
+  # ===========================================================================
+  /v1/batches:
+    post:
+      tags: [Batches]
+      operationId: createBatch
+      summary: Register uploaded objects and enqueue an ingestion batch
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBatchRequest"
+      responses:
+        "202":
+          description: Batch accepted for asynchronous ingestion
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateBatchResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      tags: [Batches]
+      operationId: listBatches
+      summary: List ingestion batches (own for analyst; all tenant for tenant_admin)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/BatchStatus" }
+      responses:
+        "200":
+          description: Paginated batches
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/batches/{batch_id}:
+    get:
+      tags: [Batches]
+      operationId: getBatchStatus
+      summary: Poll batch progress and per-file `ingestion_status`
+      parameters:
+        - name: batch_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: ingestion_status
+          in: query
+          schema: { $ref: "#/components/schemas/IngestionStatus" }
+      responses:
+        "200":
+          description: Batch status and paginated per-document progress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchDetailResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ===========================================================================
+  # Chat Sessions & Streaming SSE Query
+  # ===========================================================================
+  /v1/chat/sessions:
+    post:
+      tags: [Chat]
+      operationId: createChatSession
+      summary: Create a new caller-owned chat session (thread)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: ["string", "null"], maxLength: 200 }
+      responses:
+        "201":
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatSessionSummary"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    get:
+      tags: [Chat]
+      operationId: listChatSessions
+      summary: List caller's own chat sessions (keyset paginated)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+      responses:
+        "200":
+          description: Paginated chat sessions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatSessionListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/chat/sessions/{session_id}:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    get:
+      tags: [Chat]
+      operationId: getChatSession
+      summary: Fetch session metadata and ordered turn history (with `claim_id`s)
+      responses:
+        "200":
+          description: Session metadata and turns
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatSessionDetailResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Chat]
+      operationId: deleteChatSession
+      summary: Delete caller's chat session and purge LangGraph checkpoints
+      responses:
+        "204":
+          description: Session deleted
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/chat/sessions/{session_id}/query:
+    post:
+      tags: [Chat]
+      operationId: streamChatQuery
+      summary: Execute hybrid Q&A over SSE (or replay-only short-circuit via `Last-Event-ID`)
+      description: |
+        Requires `Accept: text/event-stream` (`406 NOT_ACCEPTABLE` otherwise).
+        Streams ordered SSE frames carrying `id: {turn_id}:{seq}` and event names strictly in
+        `status`, `evidence_trace`, `answer`, `done`, `error`, and `ping` (every 15 s).
+        `event: answer` includes `sentences[].claim_id`, `evidence_ids`, `nli_score`,
+        `abstained`, `conflict_detected`, `clarification_questions`, `missing_facts`,
+        `cache_layer_hit`, and `degradation_tier`.
+        When `Last-Event-ID: {turn_id}:{seq}` is supplied, executes a replay-only short-circuit
+        (ignoring request body and creating no new turn) from tenant-scoped Redis Stream
+        `sse:{tenant_id}:{session_id}:{turn_id}` (300 s TTL) or fails with `410 SSE_STREAM_EXPIRED`.
+      parameters:
+        - $ref: "#/components/parameters/SessionIdPath"
+        - name: thread_id
+          in: query
+          required: false
+          description: Optional 1:1 alias of `session_id`; mismatch returns `400 VALIDATION_ERROR`.
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/LastEventIdHeader"
+        - name: Accept
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: ["text/event-stream"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatQueryRequest"
+      responses:
+        "200":
+          description: Ordered Server-Sent Events stream (`id: {turn_id}:{seq}`)
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+            traceparent: { $ref: "#/components/headers/Traceparent" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/SseStreamEvent"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "406": { $ref: "#/components/responses/NotAcceptable" }
+        "410": { $ref: "#/components/responses/Gone" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  # ===========================================================================
+  # Evidence & Feedback
+  # ===========================================================================
+  /v1/evidence/{evidence_id}:
+    get:
+      tags: [Evidence]
+      operationId: getEvidenceItem
+      summary: Fetch verified payload for one citation (enforces read across all source_document_ids and section_id)
+      parameters:
+        - name: evidence_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Verified citation evidence payload
+          headers:
+            X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceItemResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/feedback:
+    post:
+      tags: [Feedback]
+      operationId: submitFeedback
+      summary: Submit granular end-user feedback on a turn or specific claim
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitFeedbackRequest"
+      responses:
+        "201":
+          description: Feedback recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedbackItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  # ===========================================================================
+  # Admin — Invitations, Users & Groups (`tenant_admin` only)
+  # ===========================================================================
+  /v1/admin/invitations:
+    post:
+      tags: [Admin]
+      operationId: createInvitation
+      summary: Create a single-use 72 h user invitation (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvitationRequest"
+      responses:
+        "201":
+          description: Invitation created (`invite_token` returned once)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateInvitationResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+    get:
+      tags: [Admin]
+      operationId: listInvitations
+      summary: List tenant invitations (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, accepted, revoked, expired]
+      responses:
+        "200":
+          description: Paginated invitations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvitationListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/invitations/{invitation_id}:
+    delete:
+      tags: [Admin]
+      operationId: revokeInvitation
+      summary: Revoke a pending invitation (`tenant_admin` only)
+      parameters:
+        - name: invitation_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Invitation revoked }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/admin/users:
+    get:
+      tags: [Admin]
+      operationId: listAdminUsers
+      summary: List tenant user principals, roles, active state, and owned-doc counts (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: tenant_role
+          in: query
+          schema: { $ref: "#/components/schemas/TenantRole" }
+        - name: is_active
+          in: query
+          schema: { type: boolean }
+        - name: search
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated tenant users
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/users/{principal_id}:
+    patch:
+      tags: [Admin]
+      operationId: updateAdminUser
+      summary: Update user role, active state, display_name, email, or external_idp_id (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/PrincipalIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAdminUserRequest"
+      responses:
+        "200":
+          description: User updated (deactivation includes owned_document_count & owned_private_document_count)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/admin/users/{principal_id}/reset-password:
+    post:
+      tags: [Admin]
+      operationId: adminResetUserPassword
+      summary: Issue an admin-initiated 1 h single-use password reset token (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/PrincipalIdPath"
+      responses:
+        "201":
+          description: Reset token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset_token, expires_at, delivered_via_email]
+                properties:
+                  reset_token: { type: string }
+                  expires_at: { type: string, format: date-time }
+                  delivered_via_email: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/admin/users/{principal_id}/revoke-sessions:
+    post:
+      tags: [Admin]
+      operationId: adminRevokeUserSessions
+      summary: Immediately revoke all active sessions and JWTs for a user (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/PrincipalIdPath"
+      responses:
+        "204": { description: All user sessions revoked }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/admin/groups:
+    get:
+      tags: [Admin]
+      operationId: listAdminGroups
+      summary: List tenant-managed ACL groups (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: is_active
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Paginated ACL groups
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminGroupListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Admin]
+      operationId: createAdminGroup
+      summary: Create a tenant ACL group (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [display_name]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 120 }
+      responses:
+        "201":
+          description: Group created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminGroupItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/admin/groups/{group_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupIdPath"
+      - name: confirm_deny_removal
+        in: query
+        required: false
+        description: Required (`true`) when deactivating or deleting a group referenced by active `deny` ACLs.
+        schema: { type: boolean, default: false }
+    patch:
+      tags: [Admin]
+      operationId: updateAdminGroup
+      summary: Rename or toggle a tenant ACL group (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 120 }
+                is_active: { type: boolean }
+      responses:
+        "200":
+          description: Group updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminGroupItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminGroup
+      summary: Delete a tenant ACL group and emit `ACL_CHANGED` (`tenant_admin` only)
+      responses:
+        "204": { description: Group deleted }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/admin/groups/{group_id}/members/{principal_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupIdPath"
+      - $ref: "#/components/parameters/PrincipalIdPath"
+    put:
+      tags: [Admin]
+      operationId: addGroupMember
+      summary: Add a user or nested group principal to a group (cycle-checked; `ACL_CHANGED`)
+      responses:
+        "204": { description: Member added }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [Admin]
+      operationId: removeGroupMember
+      summary: Remove a user or nested group principal from a group (`ACL_CHANGED`)
+      responses:
+        "204": { description: Member removed }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ===========================================================================
+  # Admin — Governance, Auth Provider, Audit, Glossaries, ER, Feedback, DSAR, Usage
+  # ===========================================================================
+  /v1/admin/documents:
+    get:
+      tags: [Admin]
+      operationId: listAdminDocuments
+      summary: Metadata-only tenant document inventory (zero C2 chunk text; `tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/DocumentStatus" }
+        - name: accessibility
+          in: query
+          schema: { $ref: "#/components/schemas/DocumentAccessibility" }
+        - name: owner_principal_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Metadata-only tenant documents
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/acls:
+    get:
+      tags: [Admin]
+      operationId: listAdminAcls
+      summary: Tenant-wide `resource_acls` governance listing (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: document_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: principal_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: effect
+          in: query
+          schema: { $ref: "#/components/schemas/AclEffect" }
+        - name: permission
+          in: query
+          schema: { $ref: "#/components/schemas/AclPermission" }
+      responses:
+        "200":
+          description: Paginated tenant-wide ACLs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResourceAclListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/auth-provider:
+    get:
+      tags: [Admin]
+      operationId: getAdminAuthProvider
+      summary: Inspect tenant `auth_mode` and OIDC provider metadata (secrets redacted; `tenant_admin` only)
+      responses:
+        "200":
+          description: Tenant auth provider configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthProviderResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      tags: [Admin]
+      operationId: upsertAdminAuthProvider
+      summary: Configure tenant `auth_mode` and SSRF-validated OIDC IdP settings (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertAuthProviderRequest"
+      responses:
+        "200":
+          description: Updated auth provider configuration (client_secret redacted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthProviderResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/admin/audit-logs:
+    get:
+      tags: [Admin]
+      operationId: listAdminAuditLogs
+      summary: Paginated read-only view of tenant `security_audit_logs` (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: user_principal_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: trace_id
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Paginated append-only audit logs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditLogListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/feedback:
+    get:
+      tags: [Admin]
+      operationId: listAdminFeedback
+      summary: Keyset-paginated feedback triage queue (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: triage_status
+          in: query
+          schema: { $ref: "#/components/schemas/FeedbackTriageStatus" }
+        - name: feedback_type
+          in: query
+          schema: { $ref: "#/components/schemas/FeedbackType" }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Paginated feedback items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedbackListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/feedback/{feedback_id}:
+    patch:
+      tags: [Admin]
+      operationId: triageAdminFeedback
+      summary: Triage user feedback (`reviewed`, `promoted_to_eval`, `dismissed`; `tenant_admin` only)
+      parameters:
+        - name: feedback_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [triage_status]
+              properties:
+                triage_status:
+                  type: string
+                  enum: [reviewed, promoted_to_eval, dismissed]
+      responses:
+        "200":
+          description: Updated feedback item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedbackItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/admin/glossaries:
+    get:
+      tags: [Admin]
+      operationId: listAdminGlossaries
+      summary: List tenant glossary terms and aliases (`tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: search
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated glossary terms
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GlossaryListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Admin]
+      operationId: createAdminGlossary
+      summary: Create a tenant glossary term (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GlossaryWriteRequest"
+      responses:
+        "201":
+          description: Glossary term created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GlossaryItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/admin/glossaries/{glossary_id}:
+    parameters:
+      - name: glossary_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Admin]
+      operationId: updateAdminGlossary
+      summary: Update a tenant glossary term or aliases (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GlossaryPatchRequest"
+      responses:
+        "200":
+          description: Glossary term updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GlossaryItem"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Admin]
+      operationId: deleteAdminGlossary
+      summary: Delete a tenant glossary term (`tenant_admin` only)
+      responses:
+        "204": { description: Glossary term deleted }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/admin/settings:
+    get:
+      tags: [Admin]
+      operationId: getAdminSettings
+      summary: Inspect tenant settings (`locale`, `pii_vault_enabled`, rate limits; `tenant_admin` only)
+      responses:
+        "200":
+          description: Tenant settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantSettingsResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    patch:
+      tags: [Admin]
+      operationId: updateAdminSettings
+      summary: Update tenant settings (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TenantSettingsPatchRequest"
+      responses:
+        "200":
+          description: Updated tenant settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TenantSettingsResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/admin/usage:
+    get:
+      tags: [Admin]
+      operationId: getAdminUsage
+      summary: FinOps token, cost, cache hit rate, and evaluation summary (`tenant_admin` only)
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: granularity
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [day, month]
+            default: day
+      responses:
+        "200":
+          description: FinOps usage and eval summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUsageResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/entities/review:
+    get:
+      tags: [Admin]
+      operationId: listEntityReviewCandidates
+      summary: List borderline entity-resolution merge candidates (0.80–0.90; `tenant_admin` only)
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/EntityMergeStatus" }
+        - name: entity_type
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated ER merge candidates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntityReviewListResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/admin/entities/resolve:
+    post:
+      tags: [Admin]
+      operationId: resolveEntityCandidate
+      summary: Approve or reject an ER merge candidate and optionally bind a glossary synonym (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveEntityRequest"
+      responses:
+        "200":
+          description: Resolution applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveEntityResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/admin/dsar/export:
+    post:
+      tags: [Admin]
+      operationId: createDsarExport
+      summary: Enqueue GDPR DSAR export for a data subject (`tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject_principal_id]
+              properties:
+                subject_principal_id: { type: string, format: uuid }
+      responses:
+        "202":
+          description: DSAR export job queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DsarJobQueuedResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/admin/dsar/erase:
+    post:
+      tags: [Admin]
+      operationId: createDsarErase
+      summary: Enqueue formal GDPR erasure (`scope` strictly `document` or `user`; `tenant_admin` only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope, target_id, ticket_id]
+              properties:
+                scope: { $ref: "#/components/schemas/DsarScope" }
+                target_id: { type: string, format: uuid }
+                ticket_id: { type: string, minLength: 1 }
+      responses:
+        "202":
+          description: DSAR erasure job queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DsarJobQueuedResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+
+  /v1/admin/dsar/jobs/{job_id}:
+    get:
+      tags: [Admin]
+      operationId: getDsarJob
+      summary: Poll DSAR job status and retrieve short-lived presigned export URL (`tenant_admin` only)
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: DSAR job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DsarJobDetailResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ===========================================================================
+  # Infrastructure Probes (Exempt from Auth and Rate Limiting)
+  # ===========================================================================
+  /v1/healthz:
+    get:
+      tags: [Health]
+      operationId: getHealthz
+      summary: Liveness probe (zero auth, zero datastore calls, exempt from rate limiting)
+      security: []
+      responses:
+        "200":
+          description: Process alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+
+  /v1/readyz:
+    get:
+      tags: [Health]
+      operationId: getReadyz
+      summary: Readiness probe (`503` on Postgres, `REDIS_AUTH_URL`, or `rag-ml-inference`; `200 degraded` on Neo4j or `REDIS_URL` cache)
+      security: []
+      responses:
+        "200":
+          description: Ready (`ok`) or serving in degraded BM25 mode (`degraded`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyzResponse"
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
+  /v1/metrics:
+    get:
+      tags: [Health]
+      operationId: getMetrics
+      summary: Prometheus scrape endpoint (internal network only, exempt from rate limiting)
+      security: []
+      responses:
+        "200":
+          description: Prometheus text exposition format
+          content:
+            text/plain; version=0.0.4:
+              schema: { type: string }
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: AegisGraph-minted asymmetric JWT (`EdDSA` or `RS256`), verified fail-closed against `REDIS_AUTH_URL`.
+    RefreshCookieAuth:
+      type: apiKey
+      in: cookie
+      name: aegis_refresh
+      description: "`HttpOnly; Secure; SameSite=Lax; Path=/v1/auth` rotating refresh token cookie (browser mode)."
+
+  headers:
+    XTraceId:
+      description: Canonical 32-hex W3C Trace Context `trace_id` (ADR-0011).
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{32}$"
+    Traceparent:
+      description: W3C Trace Context `traceparent` header.
+      schema: { type: string }
+    RateLimitLimit:
+      description: Tenant RPM/TPM limit window ceiling.
+      schema: { type: integer }
+    RateLimitRemaining:
+      description: Remaining budget in the current window.
+      schema: { type: integer }
+    RateLimitReset:
+      description: Seconds until the rate limit window resets.
+      schema: { type: integer }
+    IdempotentReplayed:
+      description: Present and `"true"` when returning a replayed 24 h idempotent response.
+      schema: { type: string, enum: ["true"] }
+    RetryAfter:
+      description: Seconds to wait before retrying a rate-limited or degraded request.
+      schema: { type: integer, minimum: 1 }
+
+  parameters:
+    LimitParam:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    CursorParam:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque stable keyset pagination cursor.
+      schema: { type: string }
+    DocumentIdPath:
+      name: document_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SessionIdPath:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PrincipalIdPath:
+      name: principal_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    GroupIdPath:
+      name: group_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated UUID retained 24 h in Redis + PostgreSQL (`409 IDEMPOTENCY_CONFLICT` on mismatched body).
+      schema: { type: string, format: uuid }
+    OriginHeader:
+      name: Origin
+      in: header
+      required: false
+      description: Mandatory and validated against `CORS_ALLOWED_ORIGINS` on cookie-authenticated auth mutations (`403 ORIGIN_FORBIDDEN`).
+      schema: { type: string, format: uri }
+    ClientModeHeader:
+      name: X-Aegis-Client-Mode
+      in: header
+      required: false
+      description: Set to `token` for non-browser CLI/service clients opting into JSON `refresh_token` delivery (forbids cookie fallback).
+      schema:
+        type: string
+        enum: [token]
+    LastEventIdHeader:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: SSE reconnect cursor `{turn_id}:{seq}` triggering replay-only short-circuit without creating a new turn.
+      schema:
+        type: string
+        pattern: "^[0-9a-fA-F-]{36}:[0-9]+$"
+
+  responses:
+    BadRequest:
+      description: Malformed request (RFC 9457 Problem Details)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    Unauthorized:
+      description: Unauthenticated, invalid credentials, or revoked token (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    Forbidden:
+      description: Role, ownership, auth mode, origin, password rotation, section-deny download, or suspended tenant refusal (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    NotFound:
+      description: Resource unknown or unreadable by caller (RFC 9457; existence-oracle invariant)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    NotAcceptable:
+      description: Unsupported `Accept` header (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    Conflict:
+      description: Idempotency conflict, duplicate, last-admin protection, target denied, or v2 section-deny review gate (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    Gone:
+      description: SSE replay stream expired (`SSE_STREAM_EXPIRED`, RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    PayloadTooLarge:
+      description: Upload or decompressed size exceeds configured ceiling (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    UnsupportedMediaType:
+      description: Content type not in parser allowlist (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    UnprocessableEntity:
+      description: Semantic validation, password policy, malware, decompression, SQL policy, or table size refusal (RFC 9457)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    RateLimited:
+      description: Tenant TPM/RPM, pre-auth IP rate limit, or per-request budget exceeded (RFC 9457)
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+    ServiceUnavailable:
+      description: Critical fail-closed dependency unavailable (`DEGRADED_SERVICE` / `ALL_TIERS_UNAVAILABLE`, RFC 9457)
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetails" }
+
+  schemas:
+    # -------------------------------------------------------------------------
+    # Canonical Enums (`docs/Database Design.md` §9 & `docs/API Documentation.md` §5.6)
+    # -------------------------------------------------------------------------
+    TenantRole:
+      type: string
+      enum: [tenant_admin, analyst, viewer]
+    AuthMode:
+      type: string
+      enum: [local_only, hybrid, oidc_only]
+    AuthMethod:
+      type: string
+      enum: [local, oidc, break_glass]
+    ClientMode:
+      type: string
+      enum: [cookie, token]
+    DocumentStatus:
+      type: string
+      enum: [draft, active, archived, deleted]
+    DocumentAccessibility:
+      type: string
+      enum: [private, restricted, tenant]
+    DocType:
+      type: string
+      enum: [pdf, docx, xlsx, pptx, csv, png, jpeg]
+    IngestionStatus:
+      type: string
+      enum:
+        - pending
+        - quarantine_passed
+        - quarantined
+        - parsing
+        - embedding
+        - pending_acl_review
+        - indexed
+        - failed
+        - superseded
+    IngestionStage:
+      type: string
+      enum: [quarantine, parse, chunk, extract_entities, embed_sync, complete]
+    BatchStatus:
+      type: string
+      enum: [queued, running, partial, succeeded, failed]
+    AclPermission:
+      type: string
+      enum: [read, write, admin]
+    AclEffect:
+      type: string
+      enum: [allow, deny]
+    QueryMode:
+      type: string
+      enum: [auto, fast, multi_hop, sql, global]
+    RoutedIntent:
+      type: string
+      enum: [single_hop, multi_hop, aggregation, global_thematic, clarify, out_of_domain]
+    DegradationTier:
+      type: string
+      enum: [none, vector_bm25, bm25]
+    EvidenceType:
+      type: string
+      enum: [pdf_passage, image_region, sql, graph_path]
+    FeedbackType:
+      type: string
+      enum: [accurate, inaccurate, unsupported_claim, wrong_source, missed_conflict, unnecessary_refusal]
+    FeedbackTriageStatus:
+      type: string
+      enum: [new, reviewed, promoted_to_eval, dismissed]
+    EntityMergeStatus:
+      type: string
+      enum: [pending, approved, rejected]
+    DsarJobType:
+      type: string
+      enum: [export, erase]
+    DsarScope:
+      type: string
+      enum: [document, user]
+    DsarStatus:
+      type: string
+      enum: [queued, running, completed, failed]
+    ErrorCode:
+      type: string
+      enum:
+        - MALFORMED_REQUEST
+        - UNAUTHENTICATED
+        - INVALID_CREDENTIALS
+        - TOKEN_REVOKED
+        - ROLE_FORBIDDEN
+        - AUTH_MODE_FORBIDDEN
+        - PASSWORD_ROTATION_REQUIRED
+        - ORIGIN_FORBIDDEN
+        - OWNERSHIP_REQUIRED
+        - SECTION_DENY_DOWNLOAD_BLOCKED
+        - TENANT_SUSPENDED
+        - DOCUMENT_NOT_FOUND
+        - EVIDENCE_NOT_FOUND
+        - SESSION_NOT_FOUND
+        - RESOURCE_NOT_FOUND
+        - NOT_ACCEPTABLE
+        - IDEMPOTENCY_CONFLICT
+        - CONFLICT
+        - LAST_ADMIN_PROTECTED
+        - SECTION_DENY_REVIEW_REQUIRED
+        - TARGET_DENIED
+        - SSE_STREAM_EXPIRED
+        - PAYLOAD_TOO_LARGE
+        - UNSUPPORTED_MEDIA_TYPE
+        - VALIDATION_ERROR
+        - INVITATION_INVALID
+        - PASSWORD_POLICY_VIOLATION
+        - MALWARE_DETECTED
+        - DECOMPRESSION_LIMIT
+        - SQL_POLICY_VIOLATION
+        - TABLE_TOO_LARGE
+        - RATE_LIMITED
+        - BUDGET_EXCEEDED
+        - DEGRADED_SERVICE
+        - ALL_TIERS_UNAVAILABLE
+        - INTERNAL
+
+    # -------------------------------------------------------------------------
+    # RFC 9457 Problem Details Envelope
+    # -------------------------------------------------------------------------
+    ProblemErrorField:
+      type: object
+      required: [pointer, detail]
+      properties:
+        pointer: { type: string }
+        detail: { type: string }
+    ProblemDetails:
+      type: object
+      required: [type, title, status, detail, instance, trace_id, code, retryable]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string }
+        trace_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        retryable: { type: boolean }
+        errors:
+          type: array
+          items: { $ref: "#/components/schemas/ProblemErrorField" }
+
+    # -------------------------------------------------------------------------
+    # Auth Schemas
+    # -------------------------------------------------------------------------
+    AuthDiscoveryResponse:
+      type: object
+      required: [auth_mode, oidc_enabled]
+      properties:
+        auth_mode: { $ref: "#/components/schemas/AuthMode" }
+        oidc_enabled: { type: boolean }
+    LoginRequest:
+      type: object
+      required: [tenant_slug, email, password]
+      properties:
+        tenant_slug: { type: string, minLength: 1 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 1 }
+    LoginUserSummary:
+      type: object
+      required: [principal_id, tenant_id, display_name, role, auth_method]
+      properties:
+        principal_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        display_name: { type: string }
+        role: { $ref: "#/components/schemas/TenantRole" }
+        auth_method: { $ref: "#/components/schemas/AuthMethod" }
+    LoginResponse:
+      type: object
+      required: [access_token, token_type, expires_in_seconds, must_rotate_password, user]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, enum: [Bearer] }
+        expires_in_seconds: { type: integer, minimum: 1 }
+        must_rotate_password: { type: boolean }
+        refresh_token:
+          type: ["string", "null"]
+          description: Returned ONLY when `X-Aegis-Client-Mode: token` is sent; omitted in browser cookie mode and break-glass logins.
+        user: { $ref: "#/components/schemas/LoginUserSummary" }
+    RegisterRequest:
+      type: object
+      required: [invite_token, display_name, password]
+      properties:
+        invite_token: { type: string, pattern: "^ag_inv_[0-9a-f]{32}_.+$" }
+        display_name: { type: string, minLength: 1, maxLength: 120 }
+        password: { type: string, minLength: 12 }
+    RegisterResponse:
+      type: object
+      required: [principal_id, tenant_id, role, display_name, status]
+      properties:
+        principal_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        role: { $ref: "#/components/schemas/TenantRole" }
+        display_name: { type: string }
+        status: { type: string, enum: [active] }
+    RefreshRequest:
+      type: object
+      properties:
+        refresh_token: { type: string, pattern: "^ag_rt_[0-9a-f]{32}_.+$" }
+    LogoutRequest:
+      type: object
+      properties:
+        refresh_token: { type: ["string", "null"] }
+    AuthMeResponse:
+      type: object
+      required: [principal_id, tenant_id, display_name, email, role, locale, groups, auth_method, must_rotate_password]
+      properties:
+        principal_id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        display_name: { type: string }
+        email: { type: ["string", "null"], format: email }
+        role: { $ref: "#/components/schemas/TenantRole" }
+        locale: { type: string, example: en-US }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [group_id, display_name]
+            properties:
+              group_id: { type: string, format: uuid }
+              display_name: { type: string }
+        auth_method: { $ref: "#/components/schemas/AuthMethod" }
+        must_rotate_password: { type: boolean }
+    PasswordChangeRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string, minLength: 1 }
+        new_password: { type: string, minLength: 12 }
+    PasswordResetRequest:
+      type: object
+      required: [tenant_slug, email]
+      properties:
+        tenant_slug: { type: string, minLength: 1 }
+        email: { type: string, format: email }
+    PasswordResetConfirmRequest:
+      type: object
+      required: [reset_token, new_password]
+      properties:
+        reset_token: { type: string, pattern: "^ag_rst_[0-9a-f]{32}_.+$" }
+        new_password: { type: string, minLength: 12 }
+
+    # -------------------------------------------------------------------------
+    # Documents, ACLs & Batches Schemas
+    # -------------------------------------------------------------------------
+    InitialGrantInput:
+      type: object
+      required: [principal_id, permission]
+      properties:
+        principal_id: { type: string, format: uuid }
+        permission: { $ref: "#/components/schemas/AclPermission" }
+    DocumentPresignRequest:
+      type: object
+      required: [filename, title, doc_type, source_system, external_source_uri, content_type, size_bytes]
+      properties:
+        document_id: { type: ["string", "null"], format: uuid }
+        filename: { type: string, minLength: 1 }
+        title: { type: string, minLength: 1 }
+        doc_type: { $ref: "#/components/schemas/DocType" }
+        source_system: { type: string }
+        external_source_uri: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer, minimum: 1 }
+        accessibility:
+          $ref: "#/components/schemas/DocumentAccessibility"
+          default: private
+        initial_grants:
+          type: array
+          items: { $ref: "#/components/schemas/InitialGrantInput" }
+          default: []
+    DocumentPresignResponse:
+      type: object
+      required: [document_id, version_id, owner_principal_id, accessibility, upload_url, expires_in_seconds]
+      properties:
+        document_id: { type: string, format: uuid }
+        version_id: { type: string, format: uuid }
+        owner_principal_id: { type: string, format: uuid }
+        accessibility: { $ref: "#/components/schemas/DocumentAccessibility" }
+        upload_url: { type: string, format: uri }
+        expires_in_seconds: { type: integer, minimum: 1 }
+    DocumentSummary:
+      type: object
+      required: [document_id, title, filename, doc_type, status, accessibility, created_by_principal_id, owner_principal_id, created_at]
+      properties:
+        document_id: { type: string, format: uuid }
+        title: { type: string }
+        filename: { type: string }
+        doc_type: { $ref: "#/components/schemas/DocType" }
+        status: { $ref: "#/components/schemas/DocumentStatus" }
+        accessibility: { $ref: "#/components/schemas/DocumentAccessibility" }
+        current_version_id: { type: ["string", "null"], format: uuid }
+        created_by_principal_id: { type: string, format: uuid }
+        owner_principal_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: ["string", "null"], format: date-time }
+        deleted_at: { type: ["string", "null"], format: date-time }
+    DocumentListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/DocumentSummary" }
+        next_cursor: { type: ["string", "null"] }
+    DocumentSectionItem:
+      type: object
+      required: [section_id, version_id, section_path, heading]
+      properties:
+        section_id: { type: string, format: uuid }
+        version_id: { type: string, format: uuid }
+        section_path: { type: string }
+        heading: { type: string }
+        page_start: { type: ["integer", "null"] }
+        page_end: { type: ["integer", "null"] }
+    DocumentSectionListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/DocumentSectionItem" }
+        next_cursor: { type: ["string", "null"] }
+    ResourceAclItem:
+      type: object
+      required: [acl_id, principal_id, permission, effect, created_at]
+      properties:
+        acl_id: { type: string, format: uuid }
+        principal_id: { type: string, format: uuid }
+        document_id: { type: ["string", "null"], format: uuid }
+        section_id: { type: ["string", "null"], format: uuid }
+        permission: { $ref: "#/components/schemas/AclPermission" }
+        effect: { $ref: "#/components/schemas/AclEffect" }
+        expires_at: { type: ["string", "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    ResourceAclListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ResourceAclItem" }
+        next_cursor: { type: ["string", "null"] }
+    UpsertDocumentAclsRequest:
+      type: object
+      required: [grants]
+      properties:
+        grants:
+          type: array
+          items:
+            type: object
+            required: [principal_id, permission, effect]
+            properties:
+              principal_id: { type: string, format: uuid }
+              section_id: { type: ["string", "null"], format: uuid }
+              permission: { $ref: "#/components/schemas/AclPermission" }
+              effect: { $ref: "#/components/schemas/AclEffect" }
+              expires_at: { type: ["string", "null"], format: date-time }
+        confirm_v2_acl_review: { type: boolean, default: false }
+    DocumentReindexResponse:
+      type: object
+      required: [document_id, version_id, reindex_of_version_id, ingestion_status]
+      properties:
+        document_id: { type: string, format: uuid }
+        version_id: { type: string, format: uuid }
+        reindex_of_version_id: { type: string, format: uuid }
+        ingestion_status: { $ref: "#/components/schemas/IngestionStatus" }
+    CreateBatchRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [document_id, version_id]
+            properties:
+              document_id: { type: string, format: uuid }
+              version_id: { type: string, format: uuid }
+        glossary_id: { type: ["string", "null"], format: uuid }
+    CreateBatchResponse:
+      type: object
+      required: [batch_id, status, accepted, rejected, items]
+      properties:
+        batch_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/BatchStatus" }
+        accepted: { type: integer, minimum: 0 }
+        rejected: { type: integer, minimum: 0 }
+        items:
+          type: array
+          items:
+            type: object
+            required: [document_id, version_id, status]
+            properties:
+              document_id: { type: string, format: uuid }
+              version_id: { type: string, format: uuid }
+              status: { type: string, enum: [accepted, rejected] }
+              error_code: { type: ["string", "null"] }
+    BatchSummary:
+      type: object
+      required: [batch_id, status, item_count, accepted_count, rejected_count, created_at]
+      properties:
+        batch_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/BatchStatus" }
+        item_count: { type: integer }
+        accepted_count: { type: integer }
+        rejected_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: ["string", "null"], format: date-time }
+    BatchListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/BatchSummary" }
+        next_cursor: { type: ["string", "null"] }
+    BatchDetailItem:
+      type: object
+      required: [document_id, filename, ingestion_status]
+      properties:
+        document_id: { type: string, format: uuid }
+        filename: { type: string }
+        ingestion_status: { $ref: "#/components/schemas/IngestionStatus" }
+        stage: { type: ["string", "null"] }
+        error: { type: ["string", "null"] }
+    BatchDetailResponse:
+      type: object
+      required: [batch_id, status, items, next_cursor]
+      properties:
+        batch_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/BatchStatus" }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/BatchDetailItem" }
+        next_cursor: { type: ["string", "null"] }
+
+    # -------------------------------------------------------------------------
+    # Chat, SSE Streaming, Evidence & Feedback Schemas
+    # -------------------------------------------------------------------------
+    ChatSessionSummary:
+      type: object
+      required: [session_id, created_at]
+      properties:
+        session_id: { type: string, format: uuid }
+        title: { type: ["string", "null"] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: ["string", "null"], format: date-time }
+    ChatSessionListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ChatSessionSummary" }
+        next_cursor: { type: ["string", "null"] }
+    CitedSentence:
+      type: object
+      required: [claim_id, text, evidence_ids, nli_score]
+      properties:
+        claim_id: { type: string, format: uuid }
+        text: { type: string }
+        evidence_ids:
+          type: array
+          items: { type: string, format: uuid }
+        nli_score: { type: number, minimum: 0.0, maximum: 1.0 }
+    ChatTurnRecord:
+      type: object
+      required: [turn_id, turn_index, user_query, routed_intent, degradation_tier, sentences, abstained, conflict_detected, created_at]
+      properties:
+        turn_id: { type: string, format: uuid }
+        turn_index: { type: integer, minimum: 1 }
+        user_query: { type: string }
+        routed_intent: { $ref: "#/components/schemas/RoutedIntent" }
+        degradation_tier: { $ref: "#/components/schemas/DegradationTier" }
+        sentences:
+          type: array
+          items: { $ref: "#/components/schemas/CitedSentence" }
+        abstained: { type: boolean }
+        conflict_detected: { type: boolean }
+        created_at: { type: string, format: date-time }
+    ChatSessionDetailResponse:
+      type: object
+      required: [session_id, created_at, turns]
+      properties:
+        session_id: { type: string, format: uuid }
+        title: { type: ["string", "null"] }
+        created_at: { type: string, format: date-time }
+        turns:
+          type: array
+          items: { $ref: "#/components/schemas/ChatTurnRecord" }
+    ChatQueryRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1 }
+        mode:
+          $ref: "#/components/schemas/QueryMode"
+          default: auto
+    SseStatusEvent:
+      type: object
+      required: [seq, step, label, elapsed_ms]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        step: { type: string }
+        label: { type: string }
+        elapsed_ms: { type: integer, minimum: 0 }
+    SseEvidenceTraceEvent:
+      type: object
+      required: [seq, evidence_lookup]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        evidence_lookup:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EvidenceItemResponse"
+        subgraph:
+          type: ["object", "null"]
+          properties:
+            nodes:
+              type: array
+              items: { type: string }
+            edges:
+              type: array
+              items: { type: string }
+    SseAnswerEvent:
+      type: object
+      required:
+        - seq
+        - routed_intent
+        - sentences
+        - abstained
+        - conflict_detected
+        - clarification_questions
+        - missing_facts
+        - cache_layer_hit
+        - degradation_tier
+      properties:
+        seq: { type: integer, minimum: 1 }
+        routed_intent: { $ref: "#/components/schemas/RoutedIntent" }
+        sentences:
+          type: array
+          items: { $ref: "#/components/schemas/CitedSentence" }
+        abstained: { type: boolean }
+        conflict_detected: { type: boolean }
+        clarification_questions:
+          type: array
+          items: { type: string }
+        missing_facts:
+          type: array
+          items: { type: string }
+        cache_layer_hit:
+          type: string
+          enum: [none, layer2, layer4]
+        degradation_tier: { $ref: "#/components/schemas/DegradationTier" }
+    SseDoneEvent:
+      type: object
+      required: [seq, turn_id, trace_id, total_ms, tokens_used]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        turn_id: { type: string, format: uuid }
+        trace_id: { type: string, pattern: "^[0-9a-f]{32}$" }
+        total_ms: { type: integer, minimum: 0 }
+        tokens_used: { type: integer, minimum: 0 }
+    SsePingEvent:
+      type: object
+      required: [seq]
+      properties:
+        seq: { type: integer, minimum: 1 }
+    SseStreamEvent:
+      type: object
+      required: [id, event, data]
+      properties:
+        id:
+          type: string
+          description: "SSE frame ID formatted `{turn_id}:{seq}`."
+          pattern: "^[0-9a-fA-F-]{36}:[0-9]+$"
+        event:
+          type: string
+          enum: [status, evidence_trace, answer, done, error, ping]
+        data:
+          oneOf:
+            - $ref: "#/components/schemas/SseStatusEvent"
+            - $ref: "#/components/schemas/SseEvidenceTraceEvent"
+            - $ref: "#/components/schemas/SseAnswerEvent"
+            - $ref: "#/components/schemas/SseDoneEvent"
+            - $ref: "#/components/schemas/ProblemDetails"
+            - $ref: "#/components/schemas/SsePingEvent"
+    EvidenceItemResponse:
+      type: object
+      required: [evidence_id, display_label, type, source_document_ids]
+      properties:
+        evidence_id: { type: string, format: uuid }
+        display_label: { type: string }
+        type: { $ref: "#/components/schemas/EvidenceType" }
+        document_id: { type: ["string", "null"], format: uuid }
+        version_id: { type: ["string", "null"], format: uuid }
+        section_id: { type: ["string", "null"], format: uuid }
+        source_document_ids:
+          type: array
+          items: { type: string, format: uuid }
+        asset_id: { type: ["string", "null"], format: uuid }
+        page_number: { type: ["integer", "null"] }
+        bbox:
+          type: array
+          items: { type: number }
+        anchor_quote: { type: ["string", "null"] }
+        safe_sql: { type: ["string", "null"] }
+        rows:
+          type: ["array", "null"]
+          items: { type: object }
+        subgraph: { type: ["object", "null"] }
+        nli_score: { type: ["number", "null"], minimum: 0.0, maximum: 1.0 }
+    SubmitFeedbackRequest:
+      type: object
+      required: [turn_id, feedback_type]
+      properties:
+        turn_id: { type: string, format: uuid }
+        claim_id: { type: ["string", "null"], format: uuid }
+        feedback_type: { $ref: "#/components/schemas/FeedbackType" }
+        comment: { type: ["string", "null"] }
+    FeedbackItem:
+      type: object
+      required: [feedback_id, turn_id, user_principal_id, feedback_type, triage_status, created_at]
+      properties:
+        feedback_id: { type: string, format: uuid }
+        turn_id: { type: string, format: uuid }
+        claim_id: { type: ["string", "null"], format: uuid }
+        user_principal_id: { type: string, format: uuid }
+        feedback_type: { $ref: "#/components/schemas/FeedbackType" }
+        triage_status: { $ref: "#/components/schemas/FeedbackTriageStatus" }
+        comment: { type: ["string", "null"] }
+        created_at: { type: string, format: date-time }
+    FeedbackListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FeedbackItem" }
+        next_cursor: { type: ["string", "null"] }
+
+    # -------------------------------------------------------------------------
+    # Admin & Governance Schemas
+    # -------------------------------------------------------------------------
+    CreateInvitationRequest:
+      type: object
+      required: [email, invited_role]
+      properties:
+        email: { type: string, format: email }
+        invited_role: { $ref: "#/components/schemas/TenantRole" }
+        initial_group_ids:
+          type: array
+          items: { type: string, format: uuid }
+          default: []
+    CreateInvitationResponse:
+      type: object
+      required: [invitation_id, invite_token, expires_at]
+      properties:
+        invitation_id: { type: string, format: uuid }
+        invite_token: { type: string }
+        expires_at: { type: string, format: date-time }
+    InvitationItem:
+      type: object
+      required: [invitation_id, email, invited_role, status, expires_at, created_at]
+      properties:
+        invitation_id: { type: string, format: uuid }
+        email: { type: ["string", "null"], format: email }
+        invited_role: { $ref: "#/components/schemas/TenantRole" }
+        status: { type: string, enum: [pending, accepted, revoked, expired] }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    InvitationListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/InvitationItem" }
+        next_cursor: { type: ["string", "null"] }
+    AdminUserItem:
+      type: object
+      required: [principal_id, display_name, tenant_role, is_active, is_break_glass]
+      properties:
+        principal_id: { type: string, format: uuid }
+        display_name: { type: string }
+        email: { type: ["string", "null"], format: email }
+        external_idp_id: { type: ["string", "null"] }
+        tenant_role: { $ref: "#/components/schemas/TenantRole" }
+        is_active: { type: boolean }
+        is_break_glass: { type: boolean }
+        owned_document_count: { type: integer, minimum: 0 }
+        owned_private_document_count: { type: integer, minimum: 0 }
+        created_at: { type: ["string", "null"], format: date-time }
+    AdminUserListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminUserItem" }
+        next_cursor: { type: ["string", "null"] }
+    UpdateAdminUserRequest:
+      type: object
+      properties:
+        tenant_role: { $ref: "#/components/schemas/TenantRole" }
+        is_active: { type: boolean }
+        display_name: { type: string, minLength: 1 }
+        email: { type: string, format: email }
+        external_idp_id: { type: ["string", "null"] }
+    AdminGroupItem:
+      type: object
+      required: [group_id, display_name, is_active]
+      properties:
+        group_id: { type: string, format: uuid }
+        display_name: { type: string }
+        is_active: { type: boolean }
+        member_count: { type: integer, minimum: 0 }
+        created_at: { type: ["string", "null"], format: date-time }
+    AdminGroupListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminGroupItem" }
+        next_cursor: { type: ["string", "null"] }
+    OidcProviderConfig:
+      type: object
+      required: [issuer, audience, jwks_url, client_id, is_enabled]
+      properties:
+        issuer: { type: string, format: uri }
+        audience: { type: string }
+        jwks_url: { type: string, format: uri }
+        client_id: { type: string }
+        role_claim_path: { type: string, default: roles }
+        group_claim_path: { type: string, default: groups }
+        role_mapping_jsonb: { type: object }
+        jit_provisioning_enabled: { type: boolean, default: true }
+        is_enabled: { type: boolean }
+    AuthProviderResponse:
+      type: object
+      required: [auth_mode]
+      properties:
+        auth_mode: { $ref: "#/components/schemas/AuthMode" }
+        oidc:
+          oneOf:
+            - $ref: "#/components/schemas/OidcProviderConfig"
+            - type: "null"
+    UpsertAuthProviderRequest:
+      type: object
+      required: [auth_mode]
+      properties:
+        auth_mode: { $ref: "#/components/schemas/AuthMode" }
+        oidc:
+          type: ["object", "null"]
+          properties:
+            issuer: { type: string, format: uri }
+            audience: { type: string }
+            jwks_url: { type: string, format: uri }
+            client_id: { type: string }
+            client_secret: { type: ["string", "null"], writeOnly: true }
+            role_claim_path: { type: string }
+            group_claim_path: { type: string }
+            role_mapping_jsonb: { type: object }
+            jit_provisioning_enabled: { type: boolean }
+            is_enabled: { type: boolean }
+    AuditLogItem:
+      type: object
+      required: [audit_id, action, occurred_at]
+      properties:
+        audit_id: { type: string, format: uuid }
+        action: { type: string }
+        user_principal_id: { type: ["string", "null"], format: uuid }
+        trace_id: { type: ["string", "null"] }
+        target_resource_type: { type: ["string", "null"] }
+        target_resource_id: { type: ["string", "null"] }
+        details: { type: object }
+        occurred_at: { type: string, format: date-time }
+    AuditLogListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AuditLogItem" }
+        next_cursor: { type: ["string", "null"] }
+    GlossaryItem:
+      type: object
+      required: [glossary_id, canonical_term, aliases, entity_type]
+      properties:
+        glossary_id: { type: string, format: uuid }
+        canonical_term: { type: string }
+        aliases:
+          type: array
+          items: { type: string }
+        entity_type: { type: string }
+        description: { type: ["string", "null"] }
+        created_at: { type: ["string", "null"], format: date-time }
+    GlossaryListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/GlossaryItem" }
+        next_cursor: { type: ["string", "null"] }
+    GlossaryWriteRequest:
+      type: object
+      required: [canonical_term, aliases, entity_type]
+      properties:
+        canonical_term: { type: string, minLength: 1 }
+        aliases:
+          type: array
+          items: { type: string }
+        entity_type: { type: string, minLength: 1 }
+        description: { type: ["string", "null"] }
+    GlossaryPatchRequest:
+      type: object
+      properties:
+        canonical_term: { type: string, minLength: 1 }
+        aliases:
+          type: array
+          items: { type: string }
+        entity_type: { type: string, minLength: 1 }
+        description: { type: ["string", "null"] }
+    TenantSettingsResponse:
+      type: object
+      required: [locale, pii_vault_enabled, rpm_limit, tpm_limit, max_upload_bytes]
+      properties:
+        locale: { type: string, example: en-US }
+        pii_vault_enabled: { type: boolean }
+        hipaa_profile: { type: boolean }
+        leiden_enabled: { type: boolean }
+        rpm_limit: { type: integer, minimum: 1 }
+        tpm_limit: { type: integer, minimum: 1 }
+        max_upload_bytes: { type: integer, minimum: 1 }
+    TenantSettingsPatchRequest:
+      type: object
+      properties:
+        locale: { type: string }
+        pii_vault_enabled: { type: boolean }
+        rpm_limit: { type: integer, minimum: 1 }
+        tpm_limit: { type: integer, minimum: 1 }
+        max_upload_bytes: { type: integer, minimum: 1 }
+    AdminUsageResponse:
+      type: object
+      required: [period, total_tokens_in, total_tokens_out, estimated_cost_usd, query_count, cache_hit_rate, by_model]
+      properties:
+        period:
+          type: object
+          required: [from, to]
+          properties:
+            from: { type: string, format: date-time }
+            to: { type: string, format: date-time }
+        total_tokens_in: { type: integer, minimum: 0 }
+        total_tokens_out: { type: integer, minimum: 0 }
+        estimated_cost_usd: { type: number, minimum: 0 }
+        query_count: { type: integer, minimum: 0 }
+        cache_hit_rate: { type: number, minimum: 0, maximum: 1 }
+        by_model:
+          type: array
+          items:
+            type: object
+            required: [model_pin, tokens_in, tokens_out, estimated_cost_usd]
+            properties:
+              model_pin: { type: string }
+              tokens_in: { type: integer }
+              tokens_out: { type: integer }
+              estimated_cost_usd: { type: number }
+        latest_eval_summary: { type: ["object", "null"] }
+    EntityReviewItem:
+      type: object
+      required: [candidate_id, source_entity_id, source_name, target_entity_id, target_name, entity_type, similarity_score, status]
+      properties:
+        candidate_id: { type: string, format: uuid }
+        source_entity_id: { type: string, format: uuid }
+        source_name: { type: string }
+        target_entity_id: { type: string, format: uuid }
+        target_name: { type: string }
+        entity_type: { type: string }
+        similarity_score: { type: number, minimum: 0.0, maximum: 1.0 }
+        status: { $ref: "#/components/schemas/EntityMergeStatus" }
+    EntityReviewListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/EntityReviewItem" }
+        next_cursor: { type: ["string", "null"] }
+    ResolveEntityRequest:
+      type: object
+      required: [candidate_id, decision]
+      properties:
+        candidate_id: { type: string, format: uuid }
+        decision: { type: string, enum: [approve, reject] }
+        glossary_id: { type: ["string", "null"], format: uuid }
+        synonym_alias: { type: ["string", "null"] }
+    ResolveEntityResponse:
+      type: object
+      required: [candidate_id, status]
+      properties:
+        candidate_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/EntityMergeStatus" }
+        merged_entity_id: { type: ["string", "null"], format: uuid }
+        glossary_id: { type: ["string", "null"], format: uuid }
+    DsarJobQueuedResponse:
+      type: object
+      required: [job_id, job_type, scope, status]
+      properties:
+        job_id: { type: string, format: uuid }
+        job_type: { $ref: "#/components/schemas/DsarJobType" }
+        scope: { $ref: "#/components/schemas/DsarScope" }
+        status: { $ref: "#/components/schemas/DsarStatus" }
+    DsarJobDetailResponse:
+      type: object
+      required: [job_id, job_type, scope, target_id, status, created_at]
+      properties:
+        job_id: { type: string, format: uuid }
+        job_type: { $ref: "#/components/schemas/DsarJobType" }
+        scope: { $ref: "#/components/schemas/DsarScope" }
+        target_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/DsarStatus" }
+        export_download_url: { type: ["string", "null"], format: uri }
+        export_expires_at: { type: ["string", "null"], format: date-time }
+        error_detail: { type: ["string", "null"] }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: ["string", "null"], format: date-time }
+    ReadyzResponse:
+      type: object
+      required: [status, degradation_tier, checks]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        degradation_tier: { $ref: "#/components/schemas/DegradationTier" }
+        checks:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [ok, degraded, down]

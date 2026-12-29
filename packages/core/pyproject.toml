@@ -1,0 +1,19 @@
+[project]
+name = "aegis-core"
+version = "0.1.0"
+description = "Shared AegisGraph runtime configuration, LLM gateway, security, and domain primitives."
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0,<1.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.7.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=75.0,<80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "core" = "." }
+packages = ["core", "core.llm"]
