@@ -8,7 +8,7 @@ WORKDIR /web
 
 RUN corepack enable
 
-COPY package.json tsconfig.json vite.config.ts index.html ./
+COPY package.json pnpm-workspace.yaml tsconfig.json node-env.d.ts vite.config.ts index.html ./
 COPY src ./src
 
 RUN pnpm install --no-frozen-lockfile && pnpm run build

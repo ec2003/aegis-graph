@@ -414,8 +414,10 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         self.assertIn("vite", pkg["devDependencies"])
         self.assertIn("@playwright/test", pkg["devDependencies"])
         self.assertIn("@axe-core/playwright", pkg["devDependencies"])
-        self.assertIn("@types/node", pkg["devDependencies"])
         self.assertIn("esbuild", pkg.get("pnpm", {}).get("onlyBuiltDependencies", []))
+        self.assertTrue((REPO_ROOT / "apps" / "web" / "node-env.d.ts").is_file())
+        pnpm_ws = (REPO_ROOT / "apps" / "web" / "pnpm-workspace.yaml").read_text(encoding="utf-8")
+        self.assertIn("esbuild: true", pnpm_ws)
         for group in ("dependencies", "devDependencies"):
             for name, spec in pkg[group].items():
                 self.assertIn("<", spec, f"npm dependency {name!r} must have an upper bound")
