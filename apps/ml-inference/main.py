@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.config import MlInferenceSettings
 from fastapi import FastAPI, Request
 
-from .models import ModelRegistry
+if TYPE_CHECKING:
+    from models import ModelRegistry
+else:
+    from .models import ModelRegistry
 
 
 def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:

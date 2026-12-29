@@ -74,7 +74,7 @@ jobs:
           if [ "${#strict_targets[@]}" -gt 0 ]; then
             uv run mypy --strict "${strict_targets[@]}"
           fi
-          uv run mypy -p api -p ml_inference -p worker -p core
+          uv run mypy apps/api apps/worker apps/ml-inference packages
 
       - name: Enforce zero ML weights in Dockerfile.api and zero Presidio in Dockerfile.worker
         run: |
