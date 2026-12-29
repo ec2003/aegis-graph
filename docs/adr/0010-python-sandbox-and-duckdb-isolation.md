@@ -14,7 +14,7 @@ The v1.0 specification contained two execution-sandbox contradictions under FR-0
 
 ## Decision
 
-1. **Materialize authorized Parquet presigned URLs into bounded `TEMP TABLE`s before disabling external access.** `duckdb_sandbox.py` enforces per-table byte (`DUCKDB_MAX_TABLE_BYTES`) and engine memory (`DUCKDB_MEMORY_LIMIT_MB`) limits with disk spill disabled (`temp_directory=''`), returning `422 TABLE_TOO_LARGE` if exceeded, and only then runs `SET enable_external_access = false` prior to executing the `sqlglot`-validated single `SELECT`.
+1. **Materialize authorized Parquet presigned URLs into bounded `TEMP TABLE`s before disabling external access.** `duckdb_sandbox.py` validates every presigned URL's scheme, host, and bucket against the configured S3/MinIO endpoint, disables extension auto-loading (`SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;`), enforces a `128 MB` max per materialized table (`DUCKDB_MAX_TABLE_BYTES`, capping two tables at `<= 256 MB` inside the `DUCKDB_MEMORY_LIMIT_MB = 512 MB` engine budget) with disk spill disabled (`temp_directory=''`), returns `422 TABLE_TOO_LARGE` if exceeded, runs `SET enable_external_access = false`, and executes the `sqlglot`-validated single `SELECT` in an isolated worker thread/subprocess with a watchdog calling `conn.interrupt()` at `DUCKDB_STATEMENT_TIMEOUT_MS = 5000` so FastAPI's event loop is never blocked.
 2. **Make DuckDB SQL the sole analytics runtime in v1.** Optional Python code execution is deferred out of v1 by default and, if enabled in a later profile, must run exclusively in an `e2b` or `gvisor` microVM (`--network=none`, `--cap-drop=ALL`). In-process Python execution of LLM-generated code is unconditionally forbidden.
 
 ## Consequences

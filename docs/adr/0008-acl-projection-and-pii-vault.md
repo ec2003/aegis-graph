@@ -1,6 +1,6 @@
 # 0008. Principal-based graph ACL projection and HMAC PII vault
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0012](0012-identity-authentication-and-access-control.md) and [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) — adds `tenant:<tenant_id>:all_users`, per-document `:RELATES_TO` edges, and BM25-safe `PII_<TYPE>_<hash8>` tokens)
 - **Date:** 2026-12-09
 - **Deciders:** Platform Engineering, Security
 - **Affects:** [ADR-0003](0003-schema-of-record.md), [Database Design.md](../Database%20Design.md), [TDD.md](../TDD.md), [THREAT-MODEL.md](../THREAT-MODEL.md), [DATA-PRIVACY.md](../DATA-PRIVACY.md), [SECURITY.md](../../SECURITY.md)
@@ -15,8 +15,8 @@ Two security gaps emerged from the v1.0 review:
 ## Decision
 
 1. **Materialize `allowed_principals` and `denied_principals` onto Neo4j nodes and relationships**, partially superseding [ADR-0003](0003-schema-of-record.md) §3 (`allowed_roles`). Every traversal enforces `ANY(p IN rel.allowed_principals WHERE p IN $user_principals) AND NONE(p IN rel.denied_principals WHERE p IN $user_principals)` on every hop.
-2. **Derive `$user_principals` at runtime from verified JWT `sub` and `roles` expanded via PostgreSQL `principal_memberships`**, with PostgreSQL `resource_acls` acting as the authoritative final check before passage hydration (especially for section-level ACLs). Every `resource_acls` or `principal_memberships` mutation must emit `ACL_CHANGED` in `transactional_outbox`.
-3. **Use keyed `HMAC-SHA256` deterministic tokens (`<TYPE-hash8>`) backed by `pii_vault_mappings` in PostgreSQL** when `pii_vault_enabled` is active for a tenant. Chunks, graph nodes, and queries are masked with the tenant's `HMAC` key before external VLM, embedding, or LLM calls, and KMS-encrypted values in `pii_vault_mappings` are re-identified only at the authenticated API response boundary.
+2. **Derive `$user_principals` at runtime from verified JWT `sub` expanded via PostgreSQL `principal_memberships` plus synthetic `tenant:<tenant_id>:all_users` (never from `tenant_role`, per [ADR-0012](0012-identity-authentication-and-access-control.md))**, with PostgreSQL `resource_acls` acting as the authoritative final check before passage hydration (especially for section-level `deny` ACLs). Every `resource_acls` or `principal_memberships` mutation must emit `ACL_CHANGED` in `transactional_outbox`.
+3. **Use keyed `HMAC-SHA256` deterministic tokens (`PII_<TYPE>_<hash8>`, amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md)) backed by `pii_vault_mappings` in PostgreSQL and a KMS-wrapped per-tenant `tenant_settings.pii_hmac_key_ciphertext` key** when `pii_vault_enabled` is active for a tenant. Chunks, graph nodes, and queries are masked before external VLM, embedding, or LLM calls (including coreference rewriting), and KMS-encrypted values in `pii_vault_mappings` are re-identified only at the authenticated API response boundary.
 
 ## Consequences
 

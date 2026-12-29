@@ -1,6 +1,6 @@
 # 0006. Deployment baseline: Compose for development, single-cluster Kubernetes for production v1
 
-- **Status:** Accepted
+- **Status:** Accepted (amended by [ADR-0013](0013-synchronous-ml-inference-and-auth-redis-topology.md) and [ADR-0014](0014-frontend-spa-architecture.md) — adds `rag-ml-inference`, split `REDIS_AUTH_URL`, ClamAV, dev Mailpit stub, and `web-spa` static hosting)
 - **Date:** 2026-12-07
 - **Deciders:** Platform Engineering, SRE
 - **Affects:** [SyRS.md](../SyRS.md) §2.1–2.2, [OPERATIONS.md](../OPERATIONS.md), [WBS.md](../WBS.md) 1.2.3
@@ -15,11 +15,15 @@ with its own question.
 
 ## Decision
 
-1. **Development and CI:** Docker Compose brings up Postgres, Neo4j, Redis, MinIO, and
-   Langfuse with one command. This is the only supported local topology.
+1. **Development and CI:** Docker Compose brings up Postgres, Neo4j, Redis (cache + auth state), MinIO, ClamAV, `rag-ml-inference`, Mailpit (dev email stub), and Langfuse with one command. This is the only supported local topology.
 2. **Production v1:** a **single Kubernetes cluster**, one namespace per environment, with the
-   sizing in [SyRS.md](../SyRS.md) §2.1 as the resource-request baseline. `rag-api` is
-   stateless and HPA-scaled; `rag-worker` is split by queue with a per-tenant concurrency cap.
+   sizing in [SyRS.md](../SyRS.md) §2.1 as the resource-request baseline. `rag-api` and
+   `rag-ml-inference` are stateless and HPA-scaled; `web-spa` is served as immutable static
+   assets behind Ingress/CDN; the single `Dockerfile.worker` image is deployed as isolated
+   workloads (`rag-worker-ingest` for parsing/embedding with `DATABASE_URL` only, and
+   `rag-worker-outbox` for outbox/reconciler/DSAR/ACL sweeps with `DATABASE_OUTBOX_URL` and
+   `REDIS_AUTH_URL`) alongside a standalone `quarantine-clamav` deployment with strict
+   NetworkPolicies and per-tenant concurrency caps.
 3. **Scale target for v1 is bounded and stated:** up to **50 tenants**, **50 concurrent
    interactive sessions**, and **10,000 documents/tenant** at a 20–50 file batch cadence. Beyond
    that is a v2 capacity exercise, not a silent assumption.
