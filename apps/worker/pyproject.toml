@@ -9,10 +9,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Layout-aware ingestion parser installed for Sprint 2 ingest builds (zero local NER packages).
-ingest = [
-    "docling>=2.0.0,<3.0.0",
-]
+# Layout-aware ingestion parser dependencies are added after CVE audit in Sprint 1/2 (WBS 2.1.1).
+ingest = []
 
 [build-system]
 requires = ["setuptools>=75.0,<80"]
