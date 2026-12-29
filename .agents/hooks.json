@@ -1,0 +1,32 @@
+{
+  "aegis-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-sync python hooks/guard_tool.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "aegis-python-ruff": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-sync python hooks/post_edit_ruff.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

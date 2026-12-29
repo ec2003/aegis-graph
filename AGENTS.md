@@ -26,7 +26,7 @@ Full repo policy lives in [`CONTRIBUTING.md`](CONTRIBUTING.md) §3–§4. Execut
   - **Scopes:** `api`, `ml-inference`, `worker`, `web`, `core`, `agent`, `retrievers`, `cache`, `security`, `auth`, `observability`, `cli`, `db`, `docs`.
 - **Syncing:** Rebase unpushed branches onto `origin/main`. On an already-pushed PR branch, merge `origin/main` into the branch (never force-push or rewrite pushed history; PRs squash-merge onto `main`).
 - **Tiered autonomy (push & PR):**
-  - **Sensitive — ask the user before `git push` or `gh pr create`:** `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `scripts/check-docs.ps1`, `docs/adr/`, normative specs (`SRS.md`, `SyRS.md`, `TDD.md`, `OPERATIONS.md`, `Database Design.md`, `API Documentation.md`, `auth-and-access-control.md`, `THREAT-MODEL.md`, `DATA-PRIVACY.md`), `packages/core/{security,retrievers,observability,db,agent,cache,cli}/`, `packages/core/config.py`, `apps/{api,ml-inference,worker}/` auth/core logic, `.env.example`, `pyproject.toml`, `uv.lock`, `.github/workflows/`, or any file deletion.
+  - **Sensitive — ask the user before `git push` or `gh pr create`:** `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `scripts/check-docs.ps1`, `docs/adr/`, normative specs (`SRS.md`, `SyRS.md`, `TDD.md`, `OPERATIONS.md`, `Database Design.md`, `API Documentation.md`, `auth-and-access-control.md`, `THREAT-MODEL.md`, `DATA-PRIVACY.md`), `packages/core/{security,retrievers,observability,db,agent,cache,cli}/`, `packages/core/config.py`, `apps/{api,ml-inference,worker}/` auth/core logic, `.env.example`, `pyproject.toml`, `uv.lock`, `.github/workflows/`, `.agents/{hooks.json,hooks/,rules/,agents/}`, or any file deletion.
   - **Routine — autonomous commit, push, and PR:** `apps/web/`, non-normative docs, unit tests/fixtures, and UI styling. Run applicable fast local checks (`check-docs.ps1`, `ruff`, unit tests) first, then push the branch and open a PR using [`.github/pull_request_template.md`](.github/pull_request_template.md).
 - **Merge & cleanup:** Humans always merge PRs into `main` (never push to `main` or run `gh pr merge`). After human merge, fast-forward local `main` (`git pull --ff-only`) and delete merged local branches (`git branch -d`).
 
@@ -53,3 +53,4 @@ Read the owning document before editing its area:
 | Requirements, NFR thresholds, WBS | [`docs/SRS.md`](docs/SRS.md), [`docs/WBS.md`](docs/WBS.md), [`docs/TRACEABILITY.md`](docs/TRACEABILITY.md) |
 | Test tiers, coverage, evals, fixtures | [`docs/TESTING.md`](docs/TESTING.md) |
 | Binding decisions & model pins | [`docs/adr/README.md`](docs/adr/README.md) (ADRs 0001–0014) |
+| Multi-agent swarms, hooks, auditors, pre-PR workflow | [`.agents/README.md`](.agents/README.md) (roster, ownership, `pre_pr_audit.py`) |
