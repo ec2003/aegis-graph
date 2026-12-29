@@ -20,7 +20,9 @@ def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        active_settings: MlInferenceSettings = getattr(application.state, "settings", None)
+        active_settings: MlInferenceSettings | None = getattr(
+            application.state, "settings", None
+        )
         if active_settings is None:
             active_settings = MlInferenceSettings()
             application.state.settings = active_settings
