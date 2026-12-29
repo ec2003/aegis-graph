@@ -912,7 +912,7 @@ paths:
               $ref: "#/components/schemas/ChatQueryRequest"
       responses:
         "200":
-          description: Ordered Server-Sent Events stream (`id: {turn_id}:{seq}`)
+          description: "Ordered Server-Sent Events stream (`id: {turn_id}:{seq}`)"
           headers:
             X-Trace-Id: { $ref: "#/components/headers/XTraceId" }
             traceparent: { $ref: "#/components/headers/Traceparent" }
@@ -2093,7 +2093,7 @@ components:
         must_rotate_password: { type: boolean }
         refresh_token:
           type: ["string", "null"]
-          description: Returned ONLY when `X-Aegis-Client-Mode: token` is sent; omitted in browser cookie mode and break-glass logins.
+          description: "Returned ONLY when `X-Aegis-Client-Mode: token` is sent; omitted in browser cookie mode and break-glass logins."
         user: { $ref: "#/components/schemas/LoginUserSummary" }
     RegisterRequest:
       type: object

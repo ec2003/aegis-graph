@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import httpx
 
@@ -684,7 +684,7 @@ class LLMGateway:
         if self._owns_client:
             await self._http.aclose()
 
-    async def __aenter__(self) -> LLMGateway:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:

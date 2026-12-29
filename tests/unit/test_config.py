@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
-
 from core.config import (
     AdminCliSettings,
     ApiSettings,
@@ -13,6 +11,7 @@ from core.config import (
     WorkerOutboxSettings,
     validate_model_pin,
 )
+from pydantic import ValidationError
 
 VALID_SHA = "a" * 64
 
