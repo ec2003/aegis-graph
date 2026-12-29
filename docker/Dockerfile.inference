@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1.7
+# Dedicated stateless synchronous ML inference tier (rag-ml-inference; ADR-0013).
+# Single owner of Presidio NER (PRESIDIO_SPACY_MODEL), cross-encoder reranker (RERANKER_MODEL),
+# and DeBERTa NLI (NLI_MODEL) weights. Runs with zero external internet egress in production.
+
+FROM ghcr.io/astral-sh/uv:0.12.5 AS uv_bin
+
+FROM python:3.12-slim AS builder
+
+ARG INSTALL_ML_EXTRAS=false
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
+
+WORKDIR /app
+
+COPY --from=uv_bin /uv /uvx /usr/local/bin/
+
+COPY pyproject.toml uv.lock ./
+COPY packages/core/pyproject.toml packages/core/pyproject.toml
+COPY apps/api/pyproject.toml apps/api/pyproject.toml
+COPY apps/ml-inference/pyproject.toml apps/ml-inference/pyproject.toml
+COPY apps/worker/pyproject.toml apps/worker/pyproject.toml
+
+RUN if [ "${INSTALL_ML_EXTRAS}" = "true" ]; then \
+        uv sync --frozen --no-dev --no-install-workspace --package aegis-ml-inference --extra models; \
+    else \
+        uv sync --frozen --no-dev --no-install-workspace --package aegis-ml-inference; \
+    fi
+
+COPY packages/core packages/core
+COPY apps/ml-inference apps/ml-inference
+
+RUN if [ "${INSTALL_ML_EXTRAS}" = "true" ]; then \
+        uv sync --frozen --no-dev --package aegis-ml-inference --extra models; \
+    else \
+        uv sync --frozen --no-dev --package aegis-ml-inference; \
+    fi
+
+FROM python:3.12-slim AS model-weights
+
+ARG PRESIDIO_SPACY_MODEL=local:en_core_web_lg-3.8.0@sha256:REPLACE_WITH_DIGEST
+ARG RERANKER_MODEL=local:bge-reranker-v2-m3@sha256:REPLACE_WITH_DIGEST
+ARG NLI_MODEL=local:deberta-v3-large-mnli-fever-anli@sha256:REPLACE_WITH_DIGEST
+ARG PRELOAD_ML_WEIGHTS=false
+
+WORKDIR /opt/models
+
+# Sprint 0 dev builds default to PRELOAD_ML_WEIGHTS=false for fast local boot.
+# Release pipelines pass PRELOAD_ML_WEIGHTS=true with verified digests to bake
+# offline weights into /opt/models so runtime pods require zero external egress.
+RUN mkdir -p /opt/models/spacy /opt/models/reranker /opt/models/nli /opt/models/hf \
+    && printf "PRESIDIO_SPACY_MODEL=%s\nRERANKER_MODEL=%s\nNLI_MODEL=%s\nPRELOAD_ML_WEIGHTS=%s\n" \
+        "${PRESIDIO_SPACY_MODEL}" "${RERANKER_MODEL}" "${NLI_MODEL}" "${PRELOAD_ML_WEIGHTS}" \
+        > /opt/models/pinned-models.manifest
+
+FROM python:3.12-slim AS runtime
+
+ARG PRESIDIO_SPACY_MODEL=local:en_core_web_lg-3.8.0@sha256:REPLACE_WITH_DIGEST
+ARG RERANKER_MODEL=local:bge-reranker-v2-m3@sha256:REPLACE_WITH_DIGEST
+ARG NLI_MODEL=local:deberta-v3-large-mnli-fever-anli@sha256:REPLACE_WITH_DIGEST
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:${PATH}" \
+    ML_INFERENCE_PORT=8001 \
+    PRESIDIO_SPACY_MODEL="${PRESIDIO_SPACY_MODEL}" \
+    RERANKER_MODEL="${RERANKER_MODEL}" \
+    NLI_MODEL="${NLI_MODEL}" \
+    MODEL_CACHE_DIR=/opt/models \
+    HF_HOME=/opt/models/hf \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+RUN groupadd --gid 10001 aegis \
+    && useradd --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin --no-create-home aegis
+
+WORKDIR /app
+
+COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv
+COPY --from=builder --chown=10001:10001 /app/packages/core /app/packages/core
+COPY --from=builder --chown=10001:10001 /app/apps/ml-inference /app/apps/ml-inference
+COPY --from=model-weights --chown=10001:10001 /opt/models /opt/models
+
+USER 10001:10001
+
+EXPOSE 8001
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"ML_INFERENCE_PORT\", \"8001\")}/internal/v1/health', timeout=3)"]
+
+CMD ["sh", "-c", "exec uvicorn ml_inference.main:app --host 0.0.0.0 --port ${ML_INFERENCE_PORT:-8001} --no-access-log"]

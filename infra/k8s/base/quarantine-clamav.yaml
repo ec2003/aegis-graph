@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quarantine-clamav
+  labels:
+    app.kubernetes.io/name: quarantine-clamav
+    app.kubernetes.io/component: quarantine
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quarantine-clamav
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quarantine-clamav
+        app.kubernetes.io/component: quarantine
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: quarantine-clamav
+          image: clamav/clamav:1.4
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CLAMAV_NO_MILTERD
+              value: "true"
+          ports:
+            - name: clamd
+              containerPort: 3310
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            tcpSocket:
+              port: clamd
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            tcpSocket:
+              port: clamd
+            initialDelaySeconds: 45
+            periodSeconds: 15
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: clamav-db
+              mountPath: /var/lib/clamav
+            - name: clamav-run
+              mountPath: /run/clamav
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: clamav-db
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: clamav-run
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quarantine-clamav
+  labels:
+    app.kubernetes.io/name: quarantine-clamav
+    app.kubernetes.io/component: quarantine
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: quarantine-clamav
+  ports:
+    - name: clamd
+      port: 3310
+      targetPort: clamd
+      protocol: TCP

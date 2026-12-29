@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-worker-ingest
+  labels:
+    app.kubernetes.io/name: rag-worker-ingest
+    app.kubernetes.io/component: worker-ingest
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rag-worker-ingest
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rag-worker-ingest
+        app.kubernetes.io/component: worker-ingest
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rag-worker-ingest
+          image: ghcr.io/ec2003/aegis-graph-worker:v0.1.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: WORKER_QUEUE
+              value: queue_heavy
+            - name: WORKER_CONCURRENCY
+              value: "2"
+          envFrom:
+            - configMapRef:
+                name: aegis-worker-ingest-config
+            # Scoped strictly to DATABASE_URL (aegis_app), REDIS_URL, S3/KMS, and LLM secrets.
+            # Never mounts DATABASE_OUTBOX_URL, DATABASE_ADMIN_URL, or REDIS_AUTH_URL.
+            - secretRef:
+                name: aegis-worker-ingest-secrets
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              cpu: "4"
+              memory: 16Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi

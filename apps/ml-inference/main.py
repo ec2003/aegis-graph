@@ -1,0 +1,52 @@
+"""FastAPI application factory for the stateless rag-ml-inference tier (ADR-0013)."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from core.config import MlInferenceSettings
+from fastapi import FastAPI, Request
+
+from .models import ModelRegistry
+
+
+def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
+    """Construct the rag-ml-inference FastAPI service with fail-closed pin validation."""
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        active_settings: MlInferenceSettings = getattr(application.state, "settings", None)
+        if active_settings is None:
+            active_settings = MlInferenceSettings()
+            application.state.settings = active_settings
+        application.state.models = ModelRegistry.from_settings(active_settings)
+        yield
+
+    application = FastAPI(
+        title="AegisGraph ML Inference",
+        version="0.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    if settings is not None:
+        application.state.settings = settings
+        application.state.models = ModelRegistry.from_settings(settings)
+
+    @application.get("/internal/v1/health")
+    async def internal_health(request: Request) -> dict[str, Any]:
+        """Internal health endpoint reporting service status and pinned model identifiers."""
+        registry: ModelRegistry | None = getattr(request.app.state, "models", None)
+        return {
+            "status": "ok",
+            "service": "rag-ml-inference",
+            "models": registry.health_summary() if registry is not None else {},
+        }
+
+    return application
+
+
+app = create_app()

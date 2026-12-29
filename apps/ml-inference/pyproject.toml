@@ -1,0 +1,28 @@
+[project]
+name = "aegis-ml-inference"
+version = "0.1.0"
+description = "AegisGraph stateless synchronous ML inference tier (Presidio NER, reranker, NLI)."
+requires-python = ">=3.12"
+dependencies = [
+    "aegis-core",
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+# Pinned runtime ML dependencies installed in production inference images (Sprint 2/4).
+models = [
+    "presidio-analyzer>=2.2.355,<3.0.0",
+    "spacy>=3.8.0,<4.0.0",
+    "torch>=2.5.0,<3.0.0",
+    "transformers>=4.46.0,<5.0.0",
+    "sentence-transformers>=3.3.0,<4.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=75.0,<80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "ml_inference" = "." }
+packages = ["ml_inference"]

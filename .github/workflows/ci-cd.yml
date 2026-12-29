@@ -1,0 +1,206 @@
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      integration: ${{ steps.filter.outputs.integration }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            integration:
+              - 'apps/api/**'
+              - 'apps/worker/**'
+              - 'apps/ml-inference/**'
+              - 'packages/core/**'
+              - 'docker/**'
+              - 'tests/integration/**'
+            web:
+              - 'apps/web/**'
+
+  tier1-unit-and-static:
+    name: Tier 1 — Unit tests, static checks & contract validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.5"
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync workspace dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Mypy strict check (config, LLM gateway & security/retriever/observability modules)
+        run: |
+          strict_targets=()
+          for candidate in \
+            packages/core/config.py \
+            packages/core/llm/gateway.py \
+            packages/core/security \
+            packages/core/retrievers \
+            packages/core/observability; do
+            if [ -e "${candidate}" ]; then
+              strict_targets+=("${candidate}")
+            fi
+          done
+          if [ "${#strict_targets[@]}" -gt 0 ]; then
+            uv run mypy --strict "${strict_targets[@]}"
+          fi
+          uv run mypy apps/api apps/worker apps/ml-inference packages
+
+      - name: Enforce zero ML weights in Dockerfile.api and zero Presidio in Dockerfile.worker
+        run: |
+          uv run python -c "
+          from pathlib import Path
+          import re
+          api_lines = [l for l in Path('docker/Dockerfile.api').read_text(encoding='utf-8').splitlines() if not l.strip().startswith('#')]
+          api_body = '\n'.join(api_lines).lower()
+          banned_api = ('torch', 'transformers', 'sentence-transformers', 'spacy', 'presidio', 'docling', 'onnxruntime', 'en_core_web')
+          found_api = [pkg for pkg in banned_api if re.search(rf'\b{re.escape(pkg)}\b', api_body)]
+          assert not found_api, f'Forbidden ML references in Dockerfile.api: {found_api}'
+          worker_lines = [l for l in Path('docker/Dockerfile.worker').read_text(encoding='utf-8').splitlines() if not l.strip().startswith('#')]
+          worker_body = '\n'.join(worker_lines).lower()
+          banned_worker = ('presidio', 'spacy', 'en_core_web')
+          found_worker = [pkg for pkg in banned_worker if re.search(rf'\b{re.escape(pkg)}\b', worker_body)]
+          assert not found_worker, f'Forbidden NER references in Dockerfile.worker: {found_worker}'
+          print('Dockerfile ML-isolation static guard: PASS')
+          "
+
+      - name: Validate OpenAPI, ontology & prompt contracts
+        run: |
+          uv run python -c "
+          from pathlib import Path
+          import yaml
+          openapi = yaml.safe_load(Path('openapi.yaml').read_text(encoding='utf-8'))
+          assert isinstance(openapi, dict) and str(openapi.get('openapi', '')).startswith('3.1'), 'openapi.yaml must declare OpenAPI 3.1.x'
+          assert openapi.get('paths'), 'openapi.yaml must define paths'
+          ontology = yaml.safe_load(Path('ontology.yaml').read_text(encoding='utf-8'))
+          assert isinstance(ontology, dict) and ontology.get('ontology_version'), 'ontology.yaml must declare ontology_version'
+          print('OpenAPI & ontology schema checks: PASS')
+          "
+          uv run python prompts/sync.py --dry-run
+
+      - name: Validate Docker Compose syntax
+        run: docker compose -f docker/docker-compose.yml config -q
+
+      - name: Run Tier 1 unit tests
+        run: uv run pytest tests/unit -q
+
+      - name: Trivy filesystem vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  tier2-integration:
+    name: Tier 2 — Integration suite (Testcontainers)
+    needs: [changes, tier1-unit-and-static]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.5"
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync workspace dependencies
+        run: uv sync --frozen
+
+      - name: Run Tier 2 integration tests (Sprint 0 skeleton-safe)
+        run: |
+          if [ ! -d tests/integration ]; then
+            echo "tests/integration directory not yet populated (Sprint 0 baseline)."
+            exit 0
+          fi
+          set +e
+          uv run pytest tests/integration -q -m integration
+          rc=$?
+          set -e
+          if [ "$rc" -eq 5 ]; then
+            echo "No integration tests collected yet (Sprint 0 baseline)."
+            exit 0
+          fi
+          exit "$rc"
+
+  ui-e2e-and-a11y:
+    name: UI E2E & WCAG 2.1 AA (Playwright + axe-core)
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/web/package.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
+
+      - name: Typecheck & build static SPA
+        working-directory: apps/web
+        run: |
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E + axe-core WCAG 2.1 AA suite
+        working-directory: apps/web
+        run: pnpm run test:e2e

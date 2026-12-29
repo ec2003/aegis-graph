@@ -1,0 +1,30 @@
+"""Server-Sent Events (SSE) frame serializer matching API Documentation §5.4."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+SSE_EVENT_TYPES: frozenset[str] = frozenset(
+    {"status", "evidence_trace", "answer", "done", "error", "ping"}
+)
+
+
+def format_sse_event(
+    *,
+    turn_id: str,
+    seq: int,
+    event: str,
+    payload: dict[str, Any],
+) -> str:
+    """Serialize a single SSE frame with monotonic id `{turn_id}:{seq}`."""
+    if event not in SSE_EVENT_TYPES:
+        msg = f"Unsupported SSE event type: {event!r}"
+        raise ValueError(msg)
+    if seq < 0:
+        msg = f"SSE sequence number must be non-negative, got {seq}"
+        raise ValueError(msg)
+
+    frame_body = {"seq": seq, **payload}
+    serialized = json.dumps(frame_body, separators=(",", ":"), ensure_ascii=False)
+    return f"id: {turn_id}:{seq}\nevent: {event}\ndata: {serialized}\n\n"

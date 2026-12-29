@@ -1,0 +1,23 @@
+[project]
+name = "aegis-worker"
+version = "0.1.0"
+description = "AegisGraph Celery worker deployed as rag-worker-ingest (queue_heavy) and rag-worker-outbox (queue_fast)."
+requires-python = ">=3.12"
+dependencies = [
+    "aegis-core",
+    "celery[redis]>=5.4.0,<6.0.0",
+]
+
+[project.optional-dependencies]
+# Layout-aware ingestion parser installed for Sprint 2 ingest builds (zero local NER packages).
+ingest = [
+    "docling>=2.0.0,<3.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=75.0,<80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "worker" = "." }
+packages = ["worker", "worker.tasks", "worker.parsers"]

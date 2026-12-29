@@ -1,0 +1,566 @@
+# AegisGraph local development & CI Docker Compose stack
+# Topology per docs/SyRS.md §2.1-2.2, ADR-0006, ADR-0013, and ADR-0014.
+# All variable names match the authoritative contract in .env.example.
+
+name: aegis-graph
+
+services:
+  # ---------------------------------------------------------------------------
+  # Data & Infrastructure Tier
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aegis
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-change-me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d aegis"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  neo4j:
+    image: neo4j:5.20.0-community
+    restart: unless-stopped
+    environment:
+      # Neo4j Community initializes the built-in `neo4j` superuser via NEO4J_AUTH;
+      # Sprint 1 provisioning scripts create the scoped `aegis` role if configured.
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-change-me}
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1g
+      NEO4J_server_memory_pagecache_size: 512m
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 25s
+
+  # Ephemeral Cache & Broker Redis (REDIS_URL; ADR-0013):
+  # volatile-lru ensures TTL-less corpus_epoch and Celery queues are never evicted,
+  # while TTL-bounded Layer 2/4 caches and SSE resume streams evict cleanly.
+  redis-cache:
+    image: redis/redis-stack-server:7.2.0-v15
+    restart: unless-stopped
+    environment:
+      REDIS_ARGS: "--maxmemory 512mb --maxmemory-policy volatile-lru --save \"\""
+    ports:
+      - "6379:6379"
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Persistent Auth State Redis (REDIS_AUTH_URL; ADR-0013):
+  # noeviction + AOF everysec guarantees active JWT/session/tenant revocations,
+  # login lockouts, and OIDC PKCE state are never evicted under memory pressure.
+  redis-auth:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_auth_data:/data
+    networks:
+      - auth-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-02-21T16-00-46Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      S3_BUCKET: ${S3_BUCKET:-aegis-store}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$${S3_ACCESS_KEY}" "$${S3_SECRET_KEY}" &&
+        mc mb --ignore-existing "local/$${S3_BUCKET}" &&
+        mc version enable "local/$${S3_BUCKET}"
+    networks:
+      - data-net
+    restart: "no"
+
+  # Standalone Quarantine Malware Scanner (SyRS §2.1-2.2):
+  # Strictly isolated on quarantine-net with zero DB, Neo4j, Redis, S3/MinIO, KMS, or LLM access.
+  quarantine-clamav:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_MILTERD: "true"
+    ports:
+      - "3310:3310"
+    volumes:
+      - clamav_data:/var/lib/clamav
+    networks:
+      - quarantine-net
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  mailpit:
+    image: axllent/mailpit:v1.22
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8025/livez"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  langfuse-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: langfuse
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD:-langfuse-dev-change-me}
+    volumes:
+      - langfuse_pg_data:/var/lib/postgresql/data
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  langfuse:
+    image: langfuse/langfuse:2
+    restart: unless-stopped
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse-dev-change-me}@langfuse-db:5432/langfuse
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-dev-only-langfuse-nextauth-secret}
+      SALT: ${LANGFUSE_SALT:-dev-only-langfuse-salt}
+      NEXTAUTH_URL: ${LANGFUSE_HOST:-http://localhost:3000}
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "3000:3000"
+    networks:
+      - data-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/api/public/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # Application Tier
+  # ---------------------------------------------------------------------------
+  rag-ml-inference:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.inference
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-auto}
+      LOG_REDACTION_STRICT: ${LOG_REDACTION_STRICT:-false}
+      ML_INFERENCE_PORT: ${ML_INFERENCE_PORT:-8001}
+      ML_INFERENCE_TIMEOUT_SECONDS: ${ML_INFERENCE_TIMEOUT_SECONDS:-5}
+      NLI_MODEL: ${NLI_MODEL:-local:deberta-v3-large-mnli-fever-anli@sha256:REPLACE_WITH_DIGEST}
+      RERANKER_MODEL: ${RERANKER_MODEL:-local:bge-reranker-v2-m3@sha256:REPLACE_WITH_DIGEST}
+      PRESIDIO_SPACY_MODEL: ${PRESIDIO_SPACY_MODEL:-local:en_core_web_lg-3.8.0@sha256:REPLACE_WITH_DIGEST}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports:
+      - "${ML_INFERENCE_PORT:-8001}:8001"
+    networks:
+      - inference-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/internal/v1/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  rag-api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-auth:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      rag-ml-inference:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-auto}
+      LOG_TRUST_TRACEPARENT: ${LOG_TRUST_TRACEPARENT:-false}
+      LOG_REDACTION_STRICT: ${LOG_REDACTION_STRICT:-false}
+      API_PORT: ${API_PORT:-8000}
+      API_PUBLIC_BASE_URL: ${API_PUBLIC_BASE_URL:-http://localhost:8000}
+      FRONTEND_APP_URL: ${FRONTEND_APP_URL:-http://localhost:5173}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+asyncpg://aegis_app:change-me@postgres:5432/aegis}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-5000}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-aegis}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-me}
+      REDIS_URL: redis://redis-cache:6379/0
+      REDIS_AUTH_URL: redis://redis-auth:6379/0
+      CACHE_TOOL_TTL_SECONDS: ${CACHE_TOOL_TTL_SECONDS:-86400}
+      CACHE_SEMANTIC_TTL_SECONDS: ${CACHE_SEMANTIC_TTL_SECONDS:-43200}
+      CACHE_SEMANTIC_SIMILARITY_THRESHOLD: ${CACHE_SEMANTIC_SIMILARITY_THRESHOLD:-0.96}
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-aegis-store}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      PRESIGN_UPLOAD_TTL_SECONDS: ${PRESIGN_UPLOAD_TTL_SECONDS:-300}
+      PRESIGN_PARQUET_TTL_SECONDS: ${PRESIGN_PARQUET_TTL_SECONDS:-60}
+      KMS_PROVIDER: ${KMS_PROVIDER:-local}
+      KMS_ENDPOINT: ${KMS_ENDPOINT:-}
+      KMS_KEY_POLICY: ${KMS_KEY_POLICY:-per-tenant}
+      AUDIT_KMS_KEY_ID: ${AUDIT_KMS_KEY_ID:-}
+      ML_INFERENCE_URL: http://rag-ml-inference:8001
+      ML_INFERENCE_TIMEOUT_SECONDS: ${ML_INFERENCE_TIMEOUT_SECONDS:-5}
+      LLM_MODEL_FAST: ${LLM_MODEL_FAST:-openai:gpt-4o-mini-2024-07-18}
+      LLM_MODEL_SYNTH: ${LLM_MODEL_SYNTH:-openai:gpt-4.1-2025-04-14}
+      NLI_MODEL: ${NLI_MODEL:-local:deberta-v3-large-mnli-fever-anli@sha256:REPLACE_WITH_DIGEST}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-openai:text-embedding-3-large-2024-02-01}
+      VLM_MODEL: ${VLM_MODEL:-openai:gpt-4o-2024-11-20}
+      RERANKER_MODEL: ${RERANKER_MODEL:-local:bge-reranker-v2-m3@sha256:REPLACE_WITH_DIGEST}
+      PRESIDIO_SPACY_MODEL: ${PRESIDIO_SPACY_MODEL:-local:en_core_web_lg-3.8.0@sha256:REPLACE_WITH_DIGEST}
+      EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-openai:gpt-4.1-2025-04-14}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-change-me}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_REQUEST_TIMEOUT_SECONDS: ${LLM_REQUEST_TIMEOUT_SECONDS:-120}
+      LLM_ZERO_DATA_RETENTION: ${LLM_ZERO_DATA_RETENTION:-true}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      AGENT_MAX_ITERATIONS: ${AGENT_MAX_ITERATIONS:-3}
+      AGENT_MAX_TOKENS: ${AGENT_MAX_TOKENS:-32000}
+      AGENT_MAX_TOOL_CALLS: ${AGENT_MAX_TOOL_CALLS:-10}
+      TENANT_TPM_LIMIT: ${TENANT_TPM_LIMIT:-100000}
+      TENANT_RPM_LIMIT: ${TENANT_RPM_LIMIT:-600}
+      QUARANTINE_MAX_UPLOAD_BYTES: ${QUARANTINE_MAX_UPLOAD_BYTES:-52428800}
+      PII_VAULT_ENABLED: ${PII_VAULT_ENABLED:-false}
+      PII_VAULT_KMS_KEY_ID: ${PII_VAULT_KMS_KEY_ID:-}
+      DUCKDB_STATEMENT_TIMEOUT_MS: ${DUCKDB_STATEMENT_TIMEOUT_MS:-5000}
+      DUCKDB_ROW_LIMIT: ${DUCKDB_ROW_LIMIT:-1000}
+      DUCKDB_MEMORY_LIMIT_MB: ${DUCKDB_MEMORY_LIMIT_MB:-512}
+      DUCKDB_MAX_TABLE_BYTES: ${DUCKDB_MAX_TABLE_BYTES:-134217728}
+      SANDBOX_MICROVM_PROVIDER: ${SANDBOX_MICROVM_PROVIDER:-disabled}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      SMTP_HOST: mailpit
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+      SMTP_FROM_ADDRESS: ${SMTP_FROM_ADDRESS:-no-reply@aegisgraph.internal}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_WEBHOOK_SECRET: ${EMAIL_WEBHOOK_SECRET:-}
+      JWT_LOCAL_ALGORITHM: ${JWT_LOCAL_ALGORITHM:-EdDSA}
+      JWT_LOCAL_ISSUER: ${JWT_LOCAL_ISSUER:-https://api.aegisgraph.internal}
+      JWT_LOCAL_AUDIENCE: ${JWT_LOCAL_AUDIENCE:-aegisgraph-api}
+      JWT_LOCAL_KEY_ID: ${JWT_LOCAL_KEY_ID:-2026-12-primary}
+      JWT_LOCAL_PRIVATE_KEY_PEM: ${JWT_LOCAL_PRIVATE_KEY_PEM:-}
+      JWT_LOCAL_PUBLIC_JWKS_JSON: ${JWT_LOCAL_PUBLIC_JWKS_JSON:-}
+      JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+      BREAK_GLASS_SESSION_TTL_SECONDS: ${BREAK_GLASS_SESSION_TTL_SECONDS:-3600}
+      REFRESH_TOKEN_TTL_SECONDS: ${REFRESH_TOKEN_TTL_SECONDS:-604800}
+      REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS: ${REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS:-2592000}
+      INVITE_TOKEN_TTL_SECONDS: ${INVITE_TOKEN_TTL_SECONDS:-259200}
+      BOOTSTRAP_INVITE_TTL_SECONDS: ${BOOTSTRAP_INVITE_TTL_SECONDS:-86400}
+      PASSWORD_RESET_TTL_SECONDS: ${PASSWORD_RESET_TTL_SECONDS:-3600}
+      LOGIN_MAX_FAILED_ATTEMPTS: ${LOGIN_MAX_FAILED_ATTEMPTS:-5}
+      LOGIN_LOCKOUT_SECONDS: ${LOGIN_LOCKOUT_SECONDS:-900}
+      PREAUTH_IP_RPM_LIMIT: ${PREAUTH_IP_RPM_LIMIT:-60}
+      ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-4}
+      AUTH_HMAC_PEPPER: ${AUTH_HMAC_PEPPER:-change-me}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
+      DEV_SEED_ADMIN_ENABLED: ${DEV_SEED_ADMIN_ENABLED:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+      OIDC_ALLOWED_REDIRECT_ORIGINS: ${OIDC_ALLOWED_REDIRECT_ORIGINS:-http://localhost:5173}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    networks:
+      - frontend-net
+      - data-net
+      - auth-net
+      - inference-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Ingestion Worker (queue_heavy; WorkerIngestSettings):
+  # Connects to DATABASE_URL (aegis_app), REDIS_URL, S3/MinIO, quarantine-clamav, rag-ml-inference.
+  # Explicitly excluded from auth-net (no REDIS_AUTH_URL) and DATABASE_OUTBOX_URL.
+  rag-worker-ingest:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rag-ml-inference:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-auto}
+      LOG_REDACTION_STRICT: ${LOG_REDACTION_STRICT:-false}
+      WORKER_QUEUE: queue_heavy
+      WORKER_CONCURRENCY: ${QUEUE_HEAVY_CONCURRENCY:-2}
+      QUEUE_HEAVY_CONCURRENCY: ${QUEUE_HEAVY_CONCURRENCY:-2}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+asyncpg://aegis_app:change-me@postgres:5432/aegis}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-5000}
+      REDIS_URL: redis://redis-cache:6379/0
+      CELERY_BROKER_URL: redis://redis-cache:6379/1
+      CELERY_RESULT_BACKEND: redis://redis-cache:6379/2
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-aegis-store}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      KMS_PROVIDER: ${KMS_PROVIDER:-local}
+      KMS_ENDPOINT: ${KMS_ENDPOINT:-}
+      KMS_KEY_POLICY: ${KMS_KEY_POLICY:-per-tenant}
+      ML_INFERENCE_URL: http://rag-ml-inference:8001
+      ML_INFERENCE_TIMEOUT_SECONDS: ${ML_INFERENCE_TIMEOUT_SECONDS:-5}
+      CLAMAV_HOST: quarantine-clamav
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+      PARSER_VERSION: ${PARSER_VERSION:-docling-2.0.0}
+      ONTOLOGY_VERSION: ${ONTOLOGY_VERSION:-2026-01}
+      QUARANTINE_DECOMPRESSION_RATIO_MAX: ${QUARANTINE_DECOMPRESSION_RATIO_MAX:-100}
+      QUARANTINE_MAX_UPLOAD_BYTES: ${QUARANTINE_MAX_UPLOAD_BYTES:-52428800}
+      PII_VAULT_ENABLED: ${PII_VAULT_ENABLED:-false}
+      PII_VAULT_KMS_KEY_ID: ${PII_VAULT_KMS_KEY_ID:-}
+      LLM_MODEL_FAST: ${LLM_MODEL_FAST:-openai:gpt-4o-mini-2024-07-18}
+      LLM_MODEL_SYNTH: ${LLM_MODEL_SYNTH:-openai:gpt-4.1-2025-04-14}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-openai:text-embedding-3-large-2024-02-01}
+      VLM_MODEL: ${VLM_MODEL:-openai:gpt-4o-2024-11-20}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1024}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-change-me}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_REQUEST_TIMEOUT_SECONDS: ${LLM_REQUEST_TIMEOUT_SECONDS:-120}
+      LLM_ZERO_DATA_RETENTION: ${LLM_ZERO_DATA_RETENTION:-true}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    networks:
+      - data-net
+      - inference-net
+      - quarantine-net
+
+  # Outbox & Governance Worker (queue_fast; WorkerOutboxSettings):
+  # Connects to DATABASE_OUTBOX_URL (aegis_outbox_relay), Neo4j, REDIS_URL, REDIS_AUTH_URL, S3/KMS, Mailpit.
+  # Explicitly excluded from quarantine-net, inference-net, and DATABASE_URL.
+  rag-worker-outbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      redis-auth:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-auto}
+      LOG_REDACTION_STRICT: ${LOG_REDACTION_STRICT:-false}
+      WORKER_QUEUE: queue_fast
+      WORKER_CONCURRENCY: ${QUEUE_FAST_CONCURRENCY:-4}
+      QUEUE_FAST_CONCURRENCY: ${QUEUE_FAST_CONCURRENCY:-4}
+      DATABASE_OUTBOX_URL: ${COMPOSE_DATABASE_OUTBOX_URL:-postgresql+asyncpg://aegis_outbox_relay:change-me@postgres:5432/aegis}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-5000}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: ${NEO4J_USER:-aegis}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-change-me}
+      REDIS_URL: redis://redis-cache:6379/0
+      REDIS_AUTH_URL: redis://redis-auth:6379/0
+      CELERY_BROKER_URL: redis://redis-cache:6379/1
+      CELERY_RESULT_BACKEND: redis://redis-cache:6379/2
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-aegis-store}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      KMS_PROVIDER: ${KMS_PROVIDER:-local}
+      KMS_ENDPOINT: ${KMS_ENDPOINT:-}
+      KMS_KEY_POLICY: ${KMS_KEY_POLICY:-per-tenant}
+      AUDIT_KMS_KEY_ID: ${AUDIT_KMS_KEY_ID:-}
+      OUTBOX_POLL_INTERVAL_SECONDS: ${OUTBOX_POLL_INTERVAL_SECONDS:-2}
+      ACL_EXPIRY_POLL_INTERVAL_SECONDS: ${ACL_EXPIRY_POLL_INTERVAL_SECONDS:-60}
+      RECONCILER_CRON: ${RECONCILER_CRON:-0 2 * * *}
+      LLM_MODEL_FAST: ${LLM_MODEL_FAST:-openai:gpt-4o-mini-2024-07-18}
+      LLM_MODEL_SYNTH: ${LLM_MODEL_SYNTH:-openai:gpt-4.1-2025-04-14}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-change-me}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_REQUEST_TIMEOUT_SECONDS: ${LLM_REQUEST_TIMEOUT_SECONDS:-120}
+      LLM_ZERO_DATA_RETENTION: ${LLM_ZERO_DATA_RETENTION:-true}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      SMTP_HOST: mailpit
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+      SMTP_FROM_ADDRESS: ${SMTP_FROM_ADDRESS:-no-reply@aegisgraph.internal}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_WEBHOOK_SECRET: ${EMAIL_WEBHOOK_SECRET:-}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    networks:
+      - data-net
+      - auth-net
+
+  # Immutable static React 19 + TypeScript + Vite SPA served by non-root Nginx (ADR-0014).
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      rag-api:
+        condition: service_healthy
+    ports:
+      - "5173:8080"
+    networks:
+      - frontend-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  frontend-net:
+    driver: bridge
+  data-net:
+    driver: bridge
+  auth-net:
+    driver: bridge
+  inference-net:
+    driver: bridge
+  quarantine-net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  neo4j_data:
+  redis_auth_data:
+  minio_data:
+  clamav_data:
+  langfuse_pg_data:
