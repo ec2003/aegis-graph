@@ -74,7 +74,7 @@ jobs:
           if [ "${#strict_targets[@]}" -gt 0 ]; then
             uv run mypy --strict "${strict_targets[@]}"
           fi
-          uv run mypy apps/api apps/worker apps/ml-inference packages
+          uv run mypy -p api -p ml_inference -p worker -p core
 
       - name: Enforce zero ML weights in Dockerfile.api and zero Presidio in Dockerfile.worker
         run: |
@@ -96,6 +96,7 @@ jobs:
 
       - name: Validate OpenAPI, ontology & prompt contracts
         run: |
+          uv run openapi-spec-validator openapi.yaml
           uv run python -c "
           from pathlib import Path
           import yaml

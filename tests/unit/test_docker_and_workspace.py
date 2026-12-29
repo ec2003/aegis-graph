@@ -348,6 +348,7 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         ast.parse(celery_source)
         self.assertIn("queue_heavy", celery_source)
         self.assertIn("queue_fast", celery_source)
+        self.assertIn('"worker.tasks.quarantine.*": {"queue": QUEUE_HEAVY}', celery_source)
         self.assertIn('"task_acks_late": True', celery_source)
         self.assertIn('"task_reject_on_worker_lost": True', celery_source)
 
@@ -413,6 +414,8 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         self.assertIn("vite", pkg["devDependencies"])
         self.assertIn("@playwright/test", pkg["devDependencies"])
         self.assertIn("@axe-core/playwright", pkg["devDependencies"])
+        self.assertIn("@types/node", pkg["devDependencies"])
+        self.assertIn("esbuild", pkg.get("pnpm", {}).get("onlyBuiltDependencies", []))
         for group in ("dependencies", "devDependencies"):
             for name, spec in pkg[group].items():
                 self.assertIn("<", spec, f"npm dependency {name!r} must have an upper bound")
@@ -425,6 +428,8 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
             "ui-e2e-and-a11y",
             "ruff check .",
             "mypy --strict",
+            "mypy -p api -p ml_inference -p worker -p core",
+            "openapi-spec-validator openapi.yaml",
             "Dockerfile.api",
             "openapi.yaml",
             "ontology.yaml",

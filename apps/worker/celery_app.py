@@ -13,7 +13,9 @@ QUEUE_FAST = "queue_fast"
 
 TASK_ROUTES: dict[str, dict[str, str]] = {
     "worker.tasks.ingest.*": {"queue": QUEUE_HEAVY},
-    "worker.tasks.quarantine.*": {"queue": QUEUE_FAST},
+    # Quarantine runs exclusively on rag-worker-ingest (quarantine-net + CLAMAV_HOST;
+    # rag-worker-outbox performs zero untrusted file handling per SyRS §2.1-2.2).
+    "worker.tasks.quarantine.*": {"queue": QUEUE_HEAVY},
     "worker.tasks.outbox_relay.*": {"queue": QUEUE_FAST},
     "worker.tasks.reconciler.*": {"queue": QUEUE_FAST},
     "worker.tasks.dsar_purge.*": {"queue": QUEUE_FAST},
