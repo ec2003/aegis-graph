@@ -21,10 +21,10 @@ def format_sse_event(
     if event not in SSE_EVENT_TYPES:
         msg = f"Unsupported SSE event type: {event!r}"
         raise ValueError(msg)
-    if seq < 0:
-        msg = f"SSE sequence number must be non-negative, got {seq}"
+    if seq < 1:
+        msg = f"SSE sequence number must be >= 1, got {seq}"
         raise ValueError(msg)
 
-    frame_body = {"seq": seq, **payload}
+    frame_body = dict(payload) if event == "error" else {"seq": seq, **payload}
     serialized = json.dumps(frame_body, separators=(",", ":"), ensure_ascii=False)
     return f"id: {turn_id}:{seq}\nevent: {event}\ndata: {serialized}\n\n"

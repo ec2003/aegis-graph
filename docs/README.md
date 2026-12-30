@@ -164,12 +164,13 @@ Tracked openly so they are not mistaken for completeness:
 
 | Gap | Why it matters | Owner |
 | :--- | :--- | :--- |
-| No **tutorial** or **quick start** | Diátaxis requires a learning path; today none exists because nothing runs | Eng, at first vertical slice |
-| **Detailed UI/UX wireframes** | Frontend stack and Playwright/axe tier are fixed by [ADR-0014](adr/0014-frontend-spa-architecture.md); high-fidelity screen wireframes (Auth, Upload/Sharing, `UI-01`–`UI-06`, Admin Console) need sign-off before Sprint 5 | Frontend |
-| **Machine-readable `openapi.yaml`** | API contract is prose; blocks codegen and contract tests (DoR for Sprint 1) | Backend |
-| **Ontology versioning** | `ONTOLOGY_VERSION` gates backfills; `ontology.yaml` schema needed before Sprint 1 | ML |
-| **Prompt registry contract** | `prompts/` YAML-to-Langfuse sync rule scheduled in Sprint 0 (`1.2.6`) | ML |
+| No **tutorial** or **quick start** | Diátaxis requires a learning path; deferred until the first vertical slice runs | Eng, at first vertical slice |
+| **Detailed UI/UX wireframes** | Frontend stack and Playwright/axe tier are fixed by [ADR-0014](adr/0014-frontend-spa-architecture.md); high-fidelity screen wireframes (Auth, Upload/Sharing, `UI-01`–`UI-06`, Admin Console) need sign-off before Sprint 6 | Frontend |
 | **Cost model** | NFR-05 caps spend and `eval_runs.total_cost_usd` logs it; `$/query` target model still needed (`1.1.2`) | Product/FinOps |
+
+_Closed in Sprint 0 (`WBS 1.2.6`):_ machine-readable [../openapi.yaml](../openapi.yaml),
+[../ontology.yaml](../ontology.yaml), and the [../prompts/README.md](../prompts/README.md)
+YAML-to-Langfuse sync contract (`prompts/sync.py`).
 
 ---
 

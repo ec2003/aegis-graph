@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from core.config import ApiSettings
 from core.llm.gateway import (
     LLMGateway,
     LLMGatewayConfig,
@@ -249,5 +250,127 @@ def test_per_tenant_rpm_and_tpm_rate_limits_isolated_and_recover_after_window() 
         # Advancing past the 60 s window restores capacity.
         now[0] += 61.0
         await limiter.acquire("tenant-1", estimated_tokens=500)
+
+        # Reconcile extra actual tokens above initial estimate and verify TPM cap reacts.
+        await limiter.reconcile_tokens("tenant-1", estimated_tokens=500, actual_tokens=900)
+        with pytest.raises(RateLimitExceededError) as reconciled_exc:
+            await limiter.acquire("tenant-1", estimated_tokens=200)
+        assert reconciled_exc.value.limit_type == "tpm"
+
+    asyncio.run(_run())
+
+
+def test_from_api_settings_and_anthropic_azure_provider_paths() -> None:
+    settings = ApiSettings(
+        _env_file=None,
+        llm_provider="anthropic",
+        llm_api_key="anth-secret",
+        llm_model_synth="anthropic:claude-sonnet-4-20250514",
+        llm_zero_data_retention=True,
+    )
+    cfg = LLMGatewayConfig.from_api_settings(settings)
+    assert cfg.llm_provider == "anthropic"
+    assert cfg.llm_api_key == "anth-secret"
+
+    captured_anthropic: list[httpx.Request] = []
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        captured_anthropic.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_01",
+                "content": [{"type": "text", "text": "Anthropic grounded answer"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 50, "output_tokens": 25},
+            },
+        )
+
+    captured_azure: list[httpx.Request] = []
+
+    def azure_handler(request: httpx.Request) -> httpx.Response:
+        captured_azure.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "az-1",
+                "choices": [
+                    {"message": {"content": "Azure grounded answer"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+            },
+        )
+
+    async def _run() -> None:
+        anth_client = httpx.AsyncClient(transport=httpx.MockTransport(anthropic_handler))
+        gw_anth = LLMGateway(settings, http_client=anth_client)
+        anth_resp = await gw_anth.complete(
+            ModelRole.SYNTH,
+            [
+                {"role": "system", "content": "Closed-world rules."},
+                {"role": "user", "content": "Summarize clause 4."},
+            ],
+            tenant_id="tenant-anth",
+            require_zdr=True,
+        )
+        assert anth_resp.content == "Anthropic grounded answer"
+        assert anth_resp.finish_reason == "end_turn"
+        assert anth_resp.usage.total_tokens == 75
+        await anth_client.aclose()
+
+        az_client = httpx.AsyncClient(transport=httpx.MockTransport(azure_handler))
+        gw_az = LLMGateway(
+            LLMGatewayConfig(
+                llm_provider="azure-openai",
+                llm_api_key="azure-secret",
+                llm_base_url="https://my-resource.openai.azure.com/openai/v1",
+                llm_zero_data_retention=True,
+            ),
+            http_client=az_client,
+        )
+        az_resp = await gw_az.complete(
+            ModelRole.FAST,
+            [{"role": "user", "content": "Route query"}],
+            tenant_id="tenant-az",
+            max_tokens=128,
+        )
+        assert az_resp.content == "Azure grounded answer"
+        await az_client.aclose()
+
+    asyncio.run(_run())
+
+    assert captured_anthropic[0].url.path.endswith("/messages")
+    assert captured_anthropic[0].headers["x-api-key"] == "anth-secret"
+    assert captured_anthropic[0].headers["anthropic-no-store"] == "true"
+    anth_payload = json.loads(captured_anthropic[0].content)
+    assert anth_payload["system"] == "Closed-world rules."
+    assert len(anth_payload["messages"]) == 1
+
+    assert captured_azure[0].headers["api-key"] == "azure-secret"
+    az_payload = json.loads(captured_azure[0].content)
+    assert az_payload["store"] is False
+    assert az_payload["max_tokens"] == 128
+
+
+def test_complete_and_embed_reject_invalid_roles_empty_inputs_and_zdr_violations() -> None:
+    async def _run() -> None:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+        )
+        gw = LLMGateway(
+            LLMGatewayConfig(llm_zero_data_retention=False),
+            http_client=client,
+        )
+        for bad_role in (ModelRole.EMBEDDING, ModelRole.NLI, ModelRole.RERANKER):
+            with pytest.raises(ValueError, match="cannot be invoked via complete"):
+                await gw.complete(bad_role, [{"role": "user", "content": "hi"}], tenant_id="t1")
+
+        with pytest.raises(ValueError, match="at least one input text"):
+            await gw.embed([], tenant_id="t1")
+
+        with pytest.raises(ZdrPolicyViolationError):
+            await gw.embed(["HIPAA text"], tenant_id="t1", require_zdr=True)
+
+        await client.aclose()
 
     asyncio.run(_run())

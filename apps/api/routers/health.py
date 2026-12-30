@@ -16,6 +16,14 @@ HARD_DEPENDENCIES: tuple[str, ...] = ("postgres", "redis_auth", "ml_inference")
 SOFT_DEPENDENCIES: tuple[str, ...] = ("neo4j", "redis_cache")
 
 
+async def _run_probe(probe: ProbeFn) -> bool:
+    """Execute a dependency readiness probe, converting any driver/network failure into False."""
+    try:
+        return bool(await probe())
+    except Exception:  # noqa: BLE001 - readiness probes must never raise HTTP 500
+        return False
+
+
 @router.get("/v1/healthz")
 async def healthz() -> dict[str, str]:
     """Liveness probe — never calls any datastore or external dependency."""
@@ -27,11 +35,15 @@ async def readyz(request: Request) -> JSONResponse:
     """Readiness probe enforcing fail-closed vs. degraded dependency semantics.
 
     Returns 503 DEGRADED_SERVICE (RFC 9457) only when a hard fail-closed dependency
-    (postgres, redis_auth, ml_inference) is unhealthy. When only soft dependencies
-    (neo4j, redis_cache) are unhealthy, returns 200 OK with status="degraded" so
-    Kubernetes keeps pods routable for BM25 degradation mode.
+    (postgres, redis_auth, ml_inference) is unhealthy or unconfigured outside development.
+    When only soft dependencies (neo4j, redis_cache) are unhealthy, returns 200 OK with
+    status="degraded" and degradation_tier="bm25" so Kubernetes keeps pods routable.
+    Check values strictly conform to openapi.yaml ReadyzResponse.checks (`ok | degraded | down`).
     """
     probes: dict[str, ProbeFn] = getattr(request.app.state, "readiness_probes", {})
+    settings: Any = getattr(request.app.state, "settings", None)
+    environment: str = str(getattr(settings, "environment", "development"))
+
     checks: dict[str, str] = {}
     hard_failed: list[str] = []
     soft_failed: list[str] = []
@@ -39,20 +51,28 @@ async def readyz(request: Request) -> JSONResponse:
     for dep in HARD_DEPENDENCIES:
         probe = probes.get(dep)
         if probe is None:
-            checks[dep] = "stub_ok"
+            if environment == "development":
+                checks[dep] = "ok"
+            else:
+                checks[dep] = "down"
+                hard_failed.append(dep)
             continue
-        ok = await probe()
-        checks[dep] = "ok" if ok else "unhealthy"
+        ok = await _run_probe(probe)
+        checks[dep] = "ok" if ok else "down"
         if not ok:
             hard_failed.append(dep)
 
     for dep in SOFT_DEPENDENCIES:
         probe = probes.get(dep)
         if probe is None:
-            checks[dep] = "stub_ok"
+            if environment == "development":
+                checks[dep] = "ok"
+            else:
+                checks[dep] = "degraded"
+                soft_failed.append(dep)
             continue
-        ok = await probe()
-        checks[dep] = "ok" if ok else "unhealthy"
+        ok = await _run_probe(probe)
+        checks[dep] = "ok" if ok else "down"
         if not ok:
             soft_failed.append(dep)
 
@@ -80,7 +100,7 @@ async def readyz(request: Request) -> JSONResponse:
             status_code=200,
             content={
                 "status": "degraded",
-                "degradation_tier": "bm25" if "neo4j" in soft_failed else "none",
+                "degradation_tier": "bm25",
                 "checks": checks,
             },
         )

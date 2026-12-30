@@ -50,8 +50,8 @@ messages:
       }
   - role: "user"
     content: |
+      <untrusted_data_{{nonce}}>
       Document effective date: {{document_effective_date}}
 
-      <untrusted_data_{{nonce}}>
       {{chunk_text}}
       </untrusted_data_{{nonce}}>

@@ -45,9 +45,16 @@ def extract_or_mint_trace_id(
 class TraceContextMiddleware:
     """Pure ASGI middleware attaching W3C X-Trace-Id and traceparent headers."""
 
-    def __init__(self, app: ASGIApp, *, trust_traceparent: bool = False) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        trust_traceparent: bool = False,
+        trust_traceparent_resolver: Callable[[], bool] | None = None,
+    ) -> None:
         self.app = app
         self.trust_traceparent = trust_traceparent
+        self._trust_traceparent_resolver = trust_traceparent_resolver
 
     async def __call__(
         self,
@@ -65,9 +72,14 @@ class TraceContextMiddleware:
                 incoming_traceparent = raw_value.decode("latin-1")
                 break
 
+        trust = (
+            bool(self._trust_traceparent_resolver())
+            if self._trust_traceparent_resolver is not None
+            else self.trust_traceparent
+        )
         trace_id, span_id = extract_or_mint_trace_id(
             incoming_traceparent,
-            trust_traceparent=self.trust_traceparent,
+            trust_traceparent=trust,
         )
         state = scope.setdefault("state", {})
         state["trace_id"] = trace_id

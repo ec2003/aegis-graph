@@ -37,3 +37,15 @@ kubectl kustomize infra/k8s/base
 ```
 
 > **Secrets policy:** Never commit real Kubernetes `Secret` manifests or credentials to this directory. Environment overlays bind secrets from the cluster secret manager (e.g., External Secrets Operator / Cloud KMS) matching the role-scoped variables in [.env.example](../.env.example).
+
+## Container & Local Harness Variables
+
+Application `BaseSettings` variables are governed exclusively by [.env.example](../.env.example) and [docs/Source Code Documentation.md](../docs/Source%20Code%20Documentation.md) §6.3. The following container-entrypoint and local harness overrides exist outside application settings:
+
+| Variable | Where used | Purpose |
+| :--- | :--- | :--- |
+| `WORKER_QUEUE` | `docker/Dockerfile.worker`, K8s worker Deployments | Selects Celery queue (`queue_heavy` vs `queue_fast`) |
+| `WORKER_CONCURRENCY` | `docker/Dockerfile.worker`, K8s worker Deployments | Sets Celery `--concurrency` per worker deployment |
+| `VITE_API_PROXY_TARGET` | `apps/web/vite.config.ts` | Local Vite dev proxy target for `/v1` |
+| `E2E_BASE_URL` | `apps/web/playwright.config.ts` | Optional target URL for Playwright E2E runs |
+| `COMPOSE_DATABASE_URL`, `COMPOSE_DATABASE_OUTBOX_URL`, `POSTGRES_SUPERUSER_PASSWORD`, `LANGFUSE_DB_PASSWORD`, `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT` | `docker/docker-compose.yml` | Local Docker Compose bootstrap overrides only |

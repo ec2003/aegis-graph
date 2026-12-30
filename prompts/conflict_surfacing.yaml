@@ -43,9 +43,9 @@ messages:
       }
   - role: "user"
     content: |
+      <untrusted_data_{{nonce}}>
       Detected conflict hint: {{conflict_summary}}
 
-      <untrusted_data_{{nonce}}>
       {{spotlighted_evidence}}
       </untrusted_data_{{nonce}}>
 

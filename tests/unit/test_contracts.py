@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -258,3 +259,82 @@ def test_prompts_sync_live_upsert_skips_unchanged_prompts() -> None:
         assert post_count[0] == len(first)
     finally:
         client.close()
+
+
+def test_spotlighting_prompts_wrap_untrusted_variables_inside_nonce_tags() -> None:
+    for filename, var_name in (
+        ("conflict_surfacing.yaml", "{{conflict_summary}}"),
+        ("entity_extraction.yaml", "{{document_effective_date}}"),
+    ):
+        data = yaml.safe_load((PROMPTS_DIR / filename).read_text(encoding="utf-8"))
+        user_msg = next(m["content"] for m in data["messages"] if m["role"] == "user")
+        open_idx = user_msg.index("<untrusted_data_{{nonce}}>")
+        close_idx = user_msg.index("</untrusted_data_{{nonce}}>")
+        var_idx = user_msg.index(var_name)
+        assert open_idx < var_idx < close_idx, (
+            f"{filename}: {var_name} must sit inside <untrusted_data_{{{{nonce}}}}> tags (I-4)"
+        )
+
+
+def test_prompts_sync_negative_validation_and_missing_env_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_mod = _load_sync_module()
+
+    # Empty directory fails closed.
+    with pytest.raises(sync_mod.PromptValidationError, match="No \\*\\.yaml"):
+        sync_mod.discover_templates(tmp_path)
+
+    # Missing required keys.
+    bad_missing = tmp_path / "bad_missing.yaml"
+    bad_missing.write_text("name: bad-prompt\n", encoding="utf-8")
+    with pytest.raises(sync_mod.PromptValidationError, match="missing required keys"):
+        sync_mod.load_and_validate_template(bad_missing)
+
+    # Bad model role & kv_prefix_ordered=false & undeclared variable.
+    valid_base = {
+        "name": "sample-prompt",
+        "version": "1.0.0",
+        "description": "Test",
+        "model_role": "LLM_MODEL_FAST",
+        "ontology_version": "2026-01",
+        "kv_prefix_ordered": True,
+        "labels": ["test"],
+        "config": {"temperature": 0.0},
+        "variables": ["query"],
+        "messages": [
+            {"role": "system", "content": "Static system prompt."},
+            {"role": "user", "content": "Query: {{query}}"},
+        ],
+    }
+
+    bad_role = dict(valid_base, model_role="gpt-4o")
+    p_role = tmp_path / "bad_role.yaml"
+    p_role.write_text(yaml.safe_dump(bad_role), encoding="utf-8")
+    with pytest.raises(sync_mod.PromptValidationError, match="model_role"):
+        sync_mod.load_and_validate_template(p_role)
+
+    bad_kv = dict(valid_base, kv_prefix_ordered=False)
+    p_kv = tmp_path / "bad_kv.yaml"
+    p_kv.write_text(yaml.safe_dump(bad_kv), encoding="utf-8")
+    with pytest.raises(sync_mod.PromptValidationError, match="kv_prefix_ordered"):
+        sync_mod.load_and_validate_template(p_kv)
+
+    bad_vars = dict(
+        valid_base,
+        messages=[
+            {"role": "system", "content": "Static system prompt."},
+            {"role": "user", "content": "Query: {{query}} {{undeclared}}"},
+        ],
+    )
+    p_vars = tmp_path / "bad_vars.yaml"
+    p_vars.write_text(yaml.safe_dump(bad_vars), encoding="utf-8")
+    with pytest.raises(sync_mod.PromptValidationError, match="not declared"):
+        sync_mod.load_and_validate_template(p_vars)
+
+    # Live sync fails closed when Langfuse env vars are missing.
+    monkeypatch.delenv("LANGFUSE_HOST", raising=False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="LANGFUSE_HOST"):
+        sync_mod.sync_prompts(PROMPTS_DIR, dry_run=False)

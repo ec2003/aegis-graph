@@ -5,7 +5,6 @@ Designed to run both under stdlib `unittest` (before `uv sync`) and under `pytes
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import json
 import re
@@ -87,7 +86,7 @@ def _extract_compose_services_fallback(text: str) -> dict[str, str]:
 def _load_compose_data() -> dict[str, Any] | None:
     compose_text = (REPO_ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
     try:
-        import yaml  # type: ignore[import-untyped]
+        import yaml
     except ModuleNotFoundError:
         return None
     loaded = yaml.safe_load(compose_text)
@@ -340,16 +339,41 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
             self.assertNotIn(banned, worker_pyproject.lower())
 
     def test_celery_app_configures_bulkheads_and_acks_late(self) -> None:
-        celery_source = (REPO_ROOT / "apps" / "worker" / "celery_app.py").read_text(
-            encoding="utf-8"
+        from worker.celery_app import (
+            QUEUE_FAST,
+            QUEUE_HEAVY,
+            TASK_ROUTES,
+            build_celery_config,
+            create_celery_app,
         )
-        # Parse AST so syntax is validated even when celery is not installed yet.
-        ast.parse(celery_source)
-        self.assertIn("queue_heavy", celery_source)
-        self.assertIn("queue_fast", celery_source)
-        self.assertIn('"worker.tasks.quarantine.*": {"queue": QUEUE_HEAVY}', celery_source)
-        self.assertIn('"task_acks_late": True', celery_source)
-        self.assertIn('"task_reject_on_worker_lost": True', celery_source)
+
+        cfg = build_celery_config(
+            broker_url="redis://broker.test:6379/1",
+            result_backend="redis://broker.test:6379/2",
+        )
+        self.assertEqual(cfg["broker_url"], "redis://broker.test:6379/1")
+        self.assertEqual(cfg["result_backend"], "redis://broker.test:6379/2")
+        self.assertEqual(cfg["task_default_queue"], QUEUE_FAST)
+        queue_names = {q.name for q in cfg["task_queues"]}
+        self.assertEqual(queue_names, {QUEUE_HEAVY, QUEUE_FAST})
+        self.assertEqual(TASK_ROUTES["worker.tasks.quarantine.*"]["queue"], QUEUE_HEAVY)
+        self.assertEqual(TASK_ROUTES["worker.tasks.ingest.*"]["queue"], QUEUE_HEAVY)
+        self.assertEqual(TASK_ROUTES["worker.tasks.outbox_relay.*"]["queue"], QUEUE_FAST)
+        self.assertEqual(TASK_ROUTES["worker.tasks.dsar_purge.*"]["queue"], QUEUE_FAST)
+        self.assertEqual(TASK_ROUTES["worker.tasks.acl_expiry.*"]["queue"], QUEUE_FAST)
+        self.assertEqual(TASK_ROUTES["worker.tasks.community_summary.*"]["queue"], QUEUE_FAST)
+        self.assertTrue(cfg["task_acks_late"])
+        self.assertTrue(cfg["task_reject_on_worker_lost"])
+        self.assertEqual(cfg["worker_prefetch_multiplier"], 1)
+        self.assertEqual(cfg["task_serializer"], "json")
+        self.assertEqual(cfg["accept_content"], ["json"])
+
+        app = create_celery_app(
+            broker_url="redis://broker.test:6379/1",
+            result_backend="redis://broker.test:6379/2",
+        )
+        self.assertEqual(app.conf.broker_url, "redis://broker.test:6379/1")
+        self.assertTrue(app.conf.task_acks_late)
 
     def test_api_sse_and_trace_middleware_helpers(self) -> None:
         sse_mod = _load_module_from_path(
@@ -400,6 +424,9 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         ml_section = netpol_text.split("name: rag-ml-inference-netpol", 1)[1].split("---", 1)[0]
         self.assertNotIn("0.0.0.0/0", ml_section)
 
+        # Verify CGNAT 100.64.0.0/10 is excluded alongside RFC1918/IMDS on public egress rules.
+        self.assertIn("100.64.0.0/10", netpol_text)
+
         # Verify quarantine-clamav policy does not reference postgres, neo4j, redis, or minio.
         clamav_section = netpol_text.split(
             "name: quarantine-clamav-netpol", 1
@@ -407,7 +434,7 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         for forbidden_store in ("postgres", "neo4j", "redis-cache", "redis-auth", "minio"):
             self.assertNotIn(forbidden_store, clamav_section)
 
-    def test_web_package_json_valid_and_bounded(self) -> None:
+    def test_web_package_json_nginx_and_dockerfile_security(self) -> None:
         pkg = json.loads((REPO_ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8"))
         self.assertIn("react", pkg["dependencies"])
         self.assertIn("vite", pkg["devDependencies"])
@@ -420,6 +447,15 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
         for group in ("dependencies", "devDependencies"):
             for name, spec in pkg[group].items():
                 self.assertIn("<", spec, f"npm dependency {name!r} must have an upper bound")
+
+        nginx_conf = (REPO_ROOT / "apps" / "web" / "nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("location = /v1/metrics", nginx_conf)
+        self.assertIn("return 404;", nginx_conf)
+
+        web_dockerfile = (REPO_ROOT / "apps" / "web" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("pnpm-lock.yaml", web_dockerfile)
+        self.assertIn("--frozen-lockfile", web_dockerfile)
+        self.assertNotIn("--no-frozen-lockfile", web_dockerfile)
 
     def test_ci_cd_workflow_wires_tier1_tier2_and_ui_e2e(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci-cd.yml").read_text(encoding="utf-8")

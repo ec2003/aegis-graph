@@ -87,7 +87,7 @@ services:
       - --maxmemory-policy
       - noeviction
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis_auth_data:/data
     networks:
@@ -148,7 +148,7 @@ services:
     environment:
       CLAMAV_NO_MILTERD: "true"
     ports:
-      - "3310:3310"
+      - "127.0.0.1:3310:3310"
     volumes:
       - clamav_data:/var/lib/clamav
     networks:
@@ -235,7 +235,7 @@ services:
       PRESIDIO_SPACY_MODEL: ${PRESIDIO_SPACY_MODEL:-local:en_core_web_lg-3.8.0@sha256:REPLACE_WITH_DIGEST}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
-      - "${ML_INFERENCE_PORT:-8001}:8001"
+      - "127.0.0.1:${ML_INFERENCE_PORT:-8001}:8001"
     networks:
       - inference-net
     healthcheck:

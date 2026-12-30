@@ -1,13 +1,14 @@
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28 · **Index:** [docs/README.md](README.md)
+> **Status:** Design Baseline v1.0 — Sprint 0 Scaffolded · **Doc ID:** AG-SRC-006 (6 of 8) · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-30 · **Index:** [docs/README.md](README.md)
 >
-> This document specifies a target design. No part of it is implemented in this repository yet; see the [roadmap](../README.md#roadmap) for current state.
+> Sprint 0 (`WBS 1.2.3`, `1.2.5`, `1.2.6`) scaffolded the `uv` workspace, split containers, local Compose stack, K8s base manifests, CI workflows, `core/config.py`, `core/llm/gateway.py`, `openapi.yaml`, `ontology.yaml`, and `prompts/`. Domain pipelines and routers remain target design; see the [roadmap](../README.md#roadmap) for current state.
 
 ## **6. Source Code Documentation**
 
-**This is the target layout, not the current repository state.** The repository today contains a
-single placeholder package at `src/aegis_graph/__init__.py`; WBS 1.2 replaces that placeholder with
-a `uv` workspace covering `apps/api`, `apps/ml-inference`, `apps/worker`, `apps/web`, and
-`packages/core` as drawn below. Nothing in this section should be read as a claim that code exists.
+**This is the target layout.** Sprint 0 (`WBS 1.2.5`) established the `uv` workspace covering
+`apps/api`, `apps/ml-inference`, `apps/worker`, `apps/web`, `packages/core`, `infra/`, `prompts/`,
+`docker/`, and `tests/unit/`. Modules not yet listed as implemented in the
+[roadmap](../README.md#roadmap) (such as `core/security/`, `core/retrievers/`, `core/agent/`,
+`core/db/`, and domain routers) remain target design until their owning sprints land.
 
 
 ### **6.1 Monorepo Repository Layout**

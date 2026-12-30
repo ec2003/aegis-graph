@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -139,6 +140,16 @@ def validate_model_pin(
     return pin
 
 
+_PLACEHOLDER_SECRETS: frozenset[str] = frozenset({"", "change-me", "minioadmin"})
+_API_INGEST_FORBIDDEN_ROLES: frozenset[str] = frozenset(
+    {"aegis_admin", "aegis_migrator", "aegis_outbox_relay"}
+)
+_OUTBOX_FORBIDDEN_ROLES: frozenset[str] = frozenset(
+    {"aegis_admin", "aegis_migrator", "aegis_app"}
+)
+_ADMIN_CLI_FORBIDDEN_ROLES: frozenset[str] = frozenset({"aegis_app", "aegis_outbox_relay"})
+
+
 def _validate_non_empty_url(value: str, field_name: str, expected_prefixes: tuple[str, ...]) -> str:
     cleaned = value.strip()
     if not cleaned:
@@ -147,6 +158,75 @@ def _validate_non_empty_url(value: str, field_name: str, expected_prefixes: tupl
         allowed = ", ".join(expected_prefixes)
         raise ValueError(f"{field_name} must start with one of ({allowed}); got {cleaned!r}.")
     return cleaned
+
+
+def _validate_split_redis(redis_url: str, redis_auth_url: str) -> None:
+    """Enforce distinct Redis instances for volatile-lru cache vs. noeviction auth (ADR-0013)."""
+    cache_parsed = urlsplit(redis_url.strip())
+    auth_parsed = urlsplit(redis_auth_url.strip())
+    cache_endpoint = ((cache_parsed.hostname or "").lower(), cache_parsed.port or 6379)
+    auth_endpoint = ((auth_parsed.hostname or "").lower(), auth_parsed.port or 6379)
+    if redis_url.strip() == redis_auth_url.strip() or cache_endpoint == auth_endpoint:
+        raise ValueError(
+            "REDIS_AUTH_URL must point to a dedicated persistent noeviction Redis instance "
+            "(distinct host:port) separate from ephemeral REDIS_URL (ADR-0013)."
+        )
+
+
+def _validate_postgres_role(
+    database_url: str,
+    *,
+    field_name: str,
+    environment: Environment,
+    forbidden_roles: frozenset[str],
+    allow_superuser_in_dev: bool = True,
+) -> None:
+    """Reject privileged or mismatched PostgreSQL roles on service connections (I-2)."""
+    parsed = urlsplit(database_url.strip())
+    username = (parsed.username or "").strip().lower()
+    blocked = set(forbidden_roles)
+    if not (allow_superuser_in_dev and environment == "development"):
+        blocked.add("postgres")
+    if username in blocked:
+        raise ValueError(
+            f"{field_name} must not use PostgreSQL role {username!r} in {environment} (I-2)."
+        )
+
+
+def _validate_non_dev_email(
+    *,
+    environment: Environment,
+    email_provider: EmailProvider,
+    smtp_use_tls: bool,
+    email_webhook_url: str,
+) -> None:
+    if environment != "development":
+        if email_provider == "smtp" and not smtp_use_tls:
+            raise ValueError(
+                f"SMTP_USE_TLS must be true in {environment} when EMAIL_PROVIDER='smtp'."
+            )
+        if email_provider == "webhook" and not email_webhook_url.strip().startswith("https://"):
+            raise ValueError(
+                f"EMAIL_WEBHOOK_URL must use https:// in {environment} when "
+                "EMAIL_PROVIDER='webhook'."
+            )
+
+
+def _validate_non_dev_s3_kms(
+    *,
+    environment: Environment,
+    kms_provider: KmsProvider,
+    audit_kms_key_id: str,
+) -> None:
+    if environment != "development":
+        if kms_provider == "local":
+            raise ValueError(
+                f"KMS_PROVIDER='local' is allowed ONLY in development, not {environment}."
+            )
+        if not audit_kms_key_id.strip():
+            raise ValueError(
+                f"AUDIT_KMS_KEY_ID is required in {environment} for WORM audit encryption (I-9)."
+            )
 
 
 class _BaseAegisSettings(BaseSettings):
@@ -212,6 +292,11 @@ class _EmailMixin(BaseModel):
         if self.email_provider == "webhook":
             if not self.email_webhook_url.strip():
                 raise ValueError("EMAIL_WEBHOOK_URL is required when EMAIL_PROVIDER=webhook.")
+            if not self.email_webhook_url.strip().startswith(("http://", "https://")):
+                raise ValueError(
+                    "EMAIL_WEBHOOK_URL must start with http:// or https:// when "
+                    "EMAIL_PROVIDER=webhook."
+                )
             if not self.email_webhook_secret.get_secret_value().strip():
                 raise ValueError("EMAIL_WEBHOOK_SECRET is required when EMAIL_PROVIDER=webhook.")
         return self
@@ -342,13 +427,15 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
     @model_validator(mode="after")
     def _validate_api_invariants(self) -> Self:
         _validate_non_empty_url(self.database_url, "DATABASE_URL", ("postgresql",))
+        _validate_postgres_role(
+            self.database_url,
+            field_name="DATABASE_URL",
+            environment=self.environment,
+            forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
-        if self.redis_url.strip() == self.redis_auth_url.strip():
-            raise ValueError(
-                "REDIS_AUTH_URL must point to a dedicated persistent noeviction Redis "
-                "separate from ephemeral REDIS_URL (ADR-0013)."
-            )
+        _validate_split_redis(self.redis_url, self.redis_auth_url)
 
         if self.sandbox_microvm_provider != "disabled":
             raise ValueError(
@@ -356,10 +443,32 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
                 "and microVM execution are forbidden in v1 (ADR-0010)."
             )
 
-        if self.environment in ("staging", "production") and not self.auth_cookie_secure:
-            raise ValueError(
-                f"AUTH_COOKIE_SECURE must be true in {self.environment} (ADR-0012)."
-            )
+        if self.environment in ("staging", "production"):
+            if not self.auth_cookie_secure:
+                raise ValueError(
+                    f"AUTH_COOKIE_SECURE must be true in {self.environment} (ADR-0012)."
+                )
+            if not self.jwt_local_private_key_pem.get_secret_value().strip():
+                raise ValueError(
+                    f"JWT_LOCAL_PRIVATE_KEY_PEM is required in {self.environment} (ADR-0012)."
+                )
+            if not self.jwt_local_public_jwks_json.strip():
+                raise ValueError(
+                    f"JWT_LOCAL_PUBLIC_JWKS_JSON is required in {self.environment} (ADR-0012)."
+                )
+            if self.auth_hmac_pepper.get_secret_value().strip().lower() in _PLACEHOLDER_SECRETS:
+                raise ValueError(
+                    f"AUTH_HMAC_PEPPER must be a non-placeholder secret in {self.environment}."
+                )
+            if "*" in self.cors_allowed_origins_list:
+                raise ValueError(
+                    f"CORS_ALLOWED_ORIGINS must not contain wildcard '*' in {self.environment}."
+                )
+            if "*" in self.oidc_allowed_redirect_origins_list:
+                raise ValueError(
+                    "OIDC_ALLOWED_REDIRECT_ORIGINS must not contain wildcard '*' in "
+                    f"{self.environment}."
+                )
 
         if self.dev_seed_admin_enabled and self.environment != "development":
             raise ValueError(
@@ -367,10 +476,17 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
                 "(ADR-0012)."
             )
 
-        if self.kms_provider == "local" and self.environment != "development":
-            raise ValueError(
-                f"KMS_PROVIDER='local' is allowed ONLY in development, not {self.environment}."
-            )
+        _validate_non_dev_s3_kms(
+            environment=self.environment,
+            kms_provider=self.kms_provider,
+            audit_kms_key_id=self.audit_kms_key_id,
+        )
+        _validate_non_dev_email(
+            environment=self.environment,
+            email_provider=self.email_provider,
+            smtp_use_tls=self.smtp_use_tls,
+            email_webhook_url=self.email_webhook_url,
+        )
 
         for field_name in (
             "llm_model_fast",
@@ -432,14 +548,21 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
     @model_validator(mode="after")
     def _validate_ingest_invariants(self) -> Self:
         _validate_non_empty_url(self.database_url, "DATABASE_URL", ("postgresql",))
+        _validate_postgres_role(
+            self.database_url,
+            field_name="DATABASE_URL",
+            environment=self.environment,
+            forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(
             self.celery_broker_url, "CELERY_BROKER_URL", ("redis://", "rediss://")
         )
-        if self.kms_provider == "local" and self.environment != "development":
-            raise ValueError(
-                f"KMS_PROVIDER='local' is allowed ONLY in development, not {self.environment}."
-            )
+        _validate_non_dev_s3_kms(
+            environment=self.environment,
+            kms_provider=self.kms_provider,
+            audit_kms_key_id=self.audit_kms_key_id,
+        )
         for field_name in (
             "llm_model_fast",
             "llm_model_synth",
@@ -493,17 +616,26 @@ class WorkerOutboxSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGat
     @model_validator(mode="after")
     def _validate_outbox_invariants(self) -> Self:
         _validate_non_empty_url(self.database_outbox_url, "DATABASE_OUTBOX_URL", ("postgresql",))
+        _validate_postgres_role(
+            self.database_outbox_url,
+            field_name="DATABASE_OUTBOX_URL",
+            environment=self.environment,
+            forbidden_roles=_OUTBOX_FORBIDDEN_ROLES,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
-        if self.redis_url.strip() == self.redis_auth_url.strip():
-            raise ValueError(
-                "REDIS_AUTH_URL must point to a dedicated persistent noeviction Redis "
-                "separate from ephemeral REDIS_URL (ADR-0013)."
-            )
-        if self.kms_provider == "local" and self.environment != "development":
-            raise ValueError(
-                f"KMS_PROVIDER='local' is allowed ONLY in development, not {self.environment}."
-            )
+        _validate_split_redis(self.redis_url, self.redis_auth_url)
+        _validate_non_dev_s3_kms(
+            environment=self.environment,
+            kms_provider=self.kms_provider,
+            audit_kms_key_id=self.audit_kms_key_id,
+        )
+        _validate_non_dev_email(
+            environment=self.environment,
+            email_provider=self.email_provider,
+            smtp_use_tls=self.smtp_use_tls,
+            email_webhook_url=self.email_webhook_url,
+        )
         for field_name in ("llm_model_fast", "llm_model_synth", "embedding_model"):
             setattr(
                 self,
@@ -574,14 +706,28 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
     @model_validator(mode="after")
     def _validate_admin_cli_invariants(self) -> Self:
         _validate_non_empty_url(self.database_admin_url, "DATABASE_ADMIN_URL", ("postgresql",))
+        _validate_postgres_role(
+            self.database_admin_url,
+            field_name="DATABASE_ADMIN_URL",
+            environment=self.environment,
+            forbidden_roles=_ADMIN_CLI_FORBIDDEN_ROLES,
+            allow_superuser_in_dev=True,
+        )
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
         if self.dev_seed_admin_enabled and self.environment != "development":
             raise ValueError(
                 "DEV_SEED_ADMIN_ENABLED=true is allowed ONLY when ENVIRONMENT=development "
                 "(ADR-0012)."
             )
-        if self.kms_provider == "local" and self.environment != "development":
-            raise ValueError(
-                f"KMS_PROVIDER='local' is allowed ONLY in development, not {self.environment}."
-            )
+        _validate_non_dev_s3_kms(
+            environment=self.environment,
+            kms_provider=self.kms_provider,
+            audit_kms_key_id=self.audit_kms_key_id,
+        )
+        _validate_non_dev_email(
+            environment=self.environment,
+            email_provider=self.email_provider,
+            smtp_use_tls=self.smtp_use_tls,
+            email_webhook_url=self.email_webhook_url,
+        )
         return self

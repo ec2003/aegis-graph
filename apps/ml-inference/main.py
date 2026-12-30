@@ -8,11 +8,60 @@ from typing import TYPE_CHECKING, Any
 
 from core.config import MlInferenceSettings
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from models import ModelRegistry
 else:
     from .models import ModelRegistry
+
+
+class NerRequest(BaseModel):
+    """Internal Presidio NER span-detection request payload (WBS 4.2.1)."""
+
+    text: str
+    language: str = "en"
+
+
+class RerankRequest(BaseModel):
+    """Internal cross-encoder reranking request payload (WBS 4.2.1)."""
+
+    query: str
+    passages: list[str] = Field(default_factory=list)
+    top_k: int = Field(default=10, ge=1)
+
+
+class NliPair(BaseModel):
+    """Premise-hypothesis pair for DeBERTa NLI entailment verification."""
+
+    premise: str
+    hypothesis: str
+
+
+class NliRequest(BaseModel):
+    """Internal DeBERTa NLI entailment audit request payload (WBS 4.2.1)."""
+
+    pairs: list[NliPair] = Field(default_factory=list)
+
+
+def _not_implemented_rpc(request: Request, *, endpoint: str, model_role: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=501,
+        content={
+            "type": "https://errors.aegisgraph.internal/not-implemented",
+            "title": "ML inference RPC not yet implemented",
+            "status": 501,
+            "detail": (
+                f"{endpoint} ({model_role}) is scaffolded in Sprint 0 and scheduled "
+                "for implementation in WBS 4.2.1."
+            ),
+            "instance": str(request.url.path),
+            "code": "NOT_IMPLEMENTED",
+            "retryable": False,
+        },
+        media_type="application/problem+json",
+    )
 
 
 def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
@@ -31,7 +80,7 @@ def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
 
     application = FastAPI(
         title="AegisGraph ML Inference",
-        version="0.1.0",
+        version="1.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -50,6 +99,30 @@ def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
             "service": "rag-ml-inference",
             "models": registry.health_summary() if registry is not None else {},
         }
+
+    @application.post("/internal/v1/ner")
+    async def internal_ner(payload: NerRequest, request: Request) -> JSONResponse:
+        """Presidio NER span detection stub (WBS 4.2.1)."""
+        _ = payload
+        return _not_implemented_rpc(
+            request, endpoint="/internal/v1/ner", model_role="PRESIDIO_SPACY_MODEL"
+        )
+
+    @application.post("/internal/v1/rerank")
+    async def internal_rerank(payload: RerankRequest, request: Request) -> JSONResponse:
+        """Cross-encoder passage reranker stub (WBS 4.2.1)."""
+        _ = payload
+        return _not_implemented_rpc(
+            request, endpoint="/internal/v1/rerank", model_role="RERANKER_MODEL"
+        )
+
+    @application.post("/internal/v1/nli")
+    async def internal_nli(payload: NliRequest, request: Request) -> JSONResponse:
+        """DeBERTa NLI entailment audit stub (WBS 4.2.1)."""
+        _ = payload
+        return _not_implemented_rpc(
+            request, endpoint="/internal/v1/nli", model_role="NLI_MODEL"
+        )
 
     return application
 

@@ -8,10 +8,10 @@ WORKDIR /web
 
 RUN corepack enable
 
-COPY package.json pnpm-workspace.yaml tsconfig.json node-env.d.ts vite.config.ts index.html ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json node-env.d.ts vite.config.ts index.html ./
 COPY src ./src
 
-RUN pnpm install --no-frozen-lockfile && pnpm run build
+RUN pnpm install --frozen-lockfile && pnpm run build
 
 FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
 

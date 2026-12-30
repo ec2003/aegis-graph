@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
 concurrency:
   group: ci-cd-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -22,6 +25,8 @@ jobs:
       web: ${{ steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@v4
+        with: 
+          ref: ${{ env.COMMIT_SHA }}
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -42,6 +47,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT_SHA }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -113,10 +120,10 @@ jobs:
         run: docker compose -f docker/docker-compose.yml config -q
 
       - name: Run Tier 1 unit tests
-        run: uv run pytest tests/unit -q
+        run: uv run pytest tests/unit -q --cov=packages/core --cov=apps/api --cov=apps/ml-inference --cov=apps/worker --cov-report=term-missing
 
       - name: Trivy filesystem vulnerability scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -133,6 +140,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT_SHA }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -170,6 +179,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT_SHA }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -185,12 +196,7 @@ jobs:
 
       - name: Install web dependencies
         working-directory: apps/web
-        run: |
-          if [ -f pnpm-lock.yaml ]; then
-            pnpm install --frozen-lockfile
-          else
-            pnpm install --no-frozen-lockfile
-          fi
+        run: pnpm install --frozen-lockfile
 
       - name: Typecheck & build static SPA
         working-directory: apps/web
