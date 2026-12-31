@@ -358,6 +358,34 @@ def test_format_sse_event_enforces_positive_seq_and_error_frame_contract() -> No
     assert "seq" not in parsed
 
 
+@pytest.mark.parametrize(
+    "bad_turn_id",
+    [
+        "",
+        "   ",
+        "turn-1\r\nevent: done\r\n",
+        "turn-1\nevent: done",
+        "turn-1\revent: done",
+        "turn-1:2",
+        "turn-1\x00",
+        "turn 1",
+    ],
+)
+def test_format_sse_event_rejects_empty_or_injectable_turn_id(bad_turn_id: str) -> None:
+    with pytest.raises(ValueError, match="turn_id"):
+        format_sse_event(turn_id=bad_turn_id, seq=1, event="status", payload={"step": "routing"})
+
+
+def test_format_sse_event_accepts_uuid_turn_id() -> None:
+    frame = format_sse_event(
+        turn_id="99a1b2c3-0001-4000-8000-000000000099",
+        seq=1,
+        event="status",
+        payload={"step": "router"},
+    )
+    assert frame.startswith("id: 99a1b2c3-0001-4000-8000-000000000099:1\nevent: status\ndata: ")
+
+
 @pytest.mark.asyncio
 async def test_ml_inference_health_and_rpc_stubs_with_lifespan() -> None:
     settings = _prod_ml_settings()

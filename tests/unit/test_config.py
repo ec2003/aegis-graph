@@ -663,3 +663,45 @@ def test_email_placeholder_secrets_allowed_in_development() -> None:
         smtp_password="change-me",
     )
     assert dev_smtp.email_provider == "smtp"
+
+
+@pytest.mark.parametrize("bad_url", ["", "   ", "http://localhost:6379/1", "amqp://guest@broker/"])
+def test_worker_celery_broker_and_result_backend_require_redis_scheme(bad_url: str) -> None:
+    with pytest.raises(ValidationError, match="CELERY_BROKER_URL"):
+        WorkerIngestSettings(_env_file=None, celery_broker_url=bad_url)
+    with pytest.raises(ValidationError, match="CELERY_RESULT_BACKEND"):
+        WorkerIngestSettings(_env_file=None, celery_result_backend=bad_url)
+    with pytest.raises(ValidationError, match="CELERY_BROKER_URL"):
+        WorkerOutboxSettings(_env_file=None, celery_broker_url=bad_url)
+    with pytest.raises(ValidationError, match="CELERY_RESULT_BACKEND"):
+        WorkerOutboxSettings(_env_file=None, celery_result_backend=bad_url)
+
+
+@pytest.mark.parametrize(
+    ("auth_url", "colliding_celery_url"),
+    [
+        ("redis://localhost:6380/0", "redis://localhost:6380/0"),
+        ("redis://localhost:6380/0", "redis://localhost:6380/1"),
+        ("redis://redis-auth:6379/0", "rediss://REDIS-AUTH/2"),
+    ],
+)
+def test_worker_outbox_rejects_celery_urls_sharing_auth_redis_instance(
+    auth_url: str, colliding_celery_url: str
+) -> None:
+    with pytest.raises(ValidationError, match="CELERY_BROKER_URL"):
+        WorkerOutboxSettings(
+            _env_file=None,
+            redis_url="redis://redis-cache:6379/0",
+            redis_auth_url=auth_url,
+            celery_broker_url=colliding_celery_url,
+            celery_result_backend="redis://redis-cache:6379/2",
+        )
+
+    with pytest.raises(ValidationError, match="CELERY_RESULT_BACKEND"):
+        WorkerOutboxSettings(
+            _env_file=None,
+            redis_url="redis://redis-cache:6379/0",
+            redis_auth_url=auth_url,
+            celery_broker_url="redis://redis-cache:6379/1",
+            celery_result_backend=colliding_celery_url,
+        )

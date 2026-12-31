@@ -140,7 +140,27 @@ class KvPrefixBundle:
 
 _ALLOWED_HISTORY_ROLES: frozenset[str] = frozenset({"user", "assistant"})
 _FORBIDDEN_TOOL_SCHEMA_PARAMS: frozenset[str] = frozenset(
-    {"tenant_id", "role", "roles", "effective_principal_ids"}
+    {
+        "tenant_id",
+        "user_principal_id",
+        "role",
+        "roles",
+        "effective_principal_ids",
+        "auth_session_id",
+        "auth_method",
+    }
+)
+_JSON_SCHEMA_STRUCTURAL_KEYS: frozenset[str] = frozenset(
+    {
+        "$defs",
+        "definitions",
+        "additionalProperties",
+        "patternProperties",
+        "items",
+        "anyOf",
+        "oneOf",
+        "allOf",
+    }
 )
 
 
@@ -158,6 +178,8 @@ def _check_schema_params(node: Any, *, tool_name: str) -> None:
             _check_schema_params(param_schema, tool_name=tool_name)
     else:
         for key, val in node.items():
+            if key in _JSON_SCHEMA_STRUCTURAL_KEYS:
+                continue
             if str(key).strip().lower() in _FORBIDDEN_TOOL_SCHEMA_PARAMS:
                 raise ValueError(
                     f"Tool schema {tool_name!r} must not declare server-injected "
@@ -174,6 +196,26 @@ def _check_schema_params(node: Any, *, tool_name: str) -> None:
                     f"Tool schema {tool_name!r} must not require server-injected "
                     f"security parameter {req_name!r} (I-1)."
                 )
+
+    for defs_key in ("$defs", "definitions"):
+        defs_map = node.get(defs_key)
+        if isinstance(defs_map, dict):
+            for def_schema in defs_map.values():
+                _check_schema_params(def_schema, tool_name=tool_name)
+
+    additional_props = node.get("additionalProperties")
+    if isinstance(additional_props, dict):
+        _check_schema_params(additional_props, tool_name=tool_name)
+
+    pattern_props = node.get("patternProperties")
+    if isinstance(pattern_props, dict):
+        for pat_key, pat_schema in pattern_props.items():
+            if str(pat_key).strip().lower() in _FORBIDDEN_TOOL_SCHEMA_PARAMS:
+                raise ValueError(
+                    f"Tool schema {tool_name!r} must not declare server-injected "
+                    f"security parameter {pat_key!r} (I-1)."
+                )
+            _check_schema_params(pat_schema, tool_name=tool_name)
 
     items = node.get("items")
     if isinstance(items, dict):

@@ -18,6 +18,9 @@ def format_sse_event(
     payload: dict[str, Any],
 ) -> str:
     """Serialize a single SSE frame with monotonic id `{turn_id}:{seq}`."""
+    if not turn_id or any(ch.isspace() or ch in ":\x00" for ch in turn_id):
+        msg = "SSE turn_id must be a non-empty identifier without whitespace, CR/LF, NUL, or ':'"
+        raise ValueError(msg)
     if event not in SSE_EVENT_TYPES:
         msg = f"Unsupported SSE event type: {event!r}"
         raise ValueError(msg)

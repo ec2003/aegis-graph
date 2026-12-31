@@ -517,6 +517,81 @@ def test_kv_prefix_accepts_valid_user_and_assistant_history_turns() -> None:
                 ]
             },
         },
+        {
+            "name": "pydantic_defs_tool",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "ctx": {"$ref": "#/$defs/CallerContext"},
+                },
+                "$defs": {
+                    "CallerContext": {
+                        "type": "object",
+                        "properties": {"tenant_id": {"type": "string"}},
+                    }
+                },
+            },
+        },
+        {
+            "name": "draft7_definitions_tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "definitions": {
+                    "AccessFilter": {
+                        "type": "object",
+                        "properties": {"roles": {"type": "array"}},
+                    }
+                },
+            },
+        },
+        {
+            "name": "additional_props_tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {"user_principal_id": {"type": "string"}},
+                },
+            },
+        },
+        {
+            "name": "pattern_props_nested_tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "patternProperties": {
+                    "^ctx_": {
+                        "type": "object",
+                        "properties": {"auth_session_id": {"type": "string"}},
+                    }
+                },
+            },
+        },
+        {
+            "name": "pattern_props_literal_key_tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "patternProperties": {
+                    "auth_method": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "flat_user_principal_tool",
+            "parameters": {"query": "string", "user_principal_id": "string"},
+        },
+        {
+            "name": "flat_auth_session_tool",
+            "parameters": {"query": "string", "auth_session_id": "string"},
+        },
+        {
+            "name": "flat_auth_method_tool",
+            "parameters": {"query": "string", "auth_method": "string"},
+        },
     ],
 )
 def test_kv_prefix_rejects_tool_schemas_declaring_security_context_params(
@@ -539,8 +614,22 @@ def test_kv_prefix_accepts_valid_json_schema_tools_even_when_description_mention
                 "description": "Scoped by tenant_id and roles server-side via SecurityContext.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+                    "additionalProperties": False,
+                    "properties": {
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer"},
+                        "date_range": {"$ref": "#/$defs/DateRange"},
+                    },
                     "required": ["query"],
+                    "$defs": {
+                        "DateRange": {
+                            "type": "object",
+                            "properties": {
+                                "start": {"type": "string"},
+                                "end": {"type": "string"},
+                            },
+                        }
+                    },
                 },
             },
         }

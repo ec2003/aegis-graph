@@ -160,7 +160,12 @@ def _validate_non_empty_url(value: str, field_name: str, expected_prefixes: tupl
     return cleaned
 
 
-def _validate_split_redis(redis_url: str, redis_auth_url: str) -> None:
+def _validate_split_redis(
+    redis_url: str,
+    redis_auth_url: str,
+    *,
+    ephemeral_field_name: str = "REDIS_URL",
+) -> None:
     """Enforce distinct Redis instances for volatile-lru cache vs. noeviction auth (ADR-0013)."""
     cache_parsed = urlsplit(redis_url.strip())
     auth_parsed = urlsplit(redis_auth_url.strip())
@@ -169,7 +174,7 @@ def _validate_split_redis(redis_url: str, redis_auth_url: str) -> None:
     if redis_url.strip() == redis_auth_url.strip() or cache_endpoint == auth_endpoint:
         raise ValueError(
             "REDIS_AUTH_URL must point to a dedicated persistent noeviction Redis instance "
-            "(distinct host:port) separate from ephemeral REDIS_URL (ADR-0013)."
+            f"(distinct host:port) separate from ephemeral {ephemeral_field_name} (ADR-0013)."
         )
 
 
@@ -664,6 +669,9 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
         _validate_non_empty_url(
             self.celery_broker_url, "CELERY_BROKER_URL", ("redis://", "rediss://")
         )
+        _validate_non_empty_url(
+            self.celery_result_backend, "CELERY_RESULT_BACKEND", ("redis://", "rediss://")
+        )
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
@@ -749,7 +757,23 @@ class WorkerOutboxSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGat
         )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
+        _validate_non_empty_url(
+            self.celery_broker_url, "CELERY_BROKER_URL", ("redis://", "rediss://")
+        )
+        _validate_non_empty_url(
+            self.celery_result_backend, "CELERY_RESULT_BACKEND", ("redis://", "rediss://")
+        )
         _validate_split_redis(self.redis_url, self.redis_auth_url)
+        _validate_split_redis(
+            self.celery_broker_url,
+            self.redis_auth_url,
+            ephemeral_field_name="CELERY_BROKER_URL",
+        )
+        _validate_split_redis(
+            self.celery_result_backend,
+            self.redis_auth_url,
+            ephemeral_field_name="CELERY_RESULT_BACKEND",
+        )
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
