@@ -25,7 +25,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     active_env = (
         settings.environment
         if settings is not None
-        else os.environ.get("ENVIRONMENT", "development").strip().lower()
+        else os.environ.get("ENVIRONMENT", "").strip().lower()
     )
     expose_docs = active_env == "development"
 

@@ -120,7 +120,7 @@ jobs:
         run: docker compose -f docker/docker-compose.yml config -q
 
       - name: Run Tier 1 unit tests
-        run: uv run pytest tests/unit -q --cov=packages/core --cov=apps/api --cov=apps/ml-inference --cov=apps/worker --cov-report=term-missing
+        run: uv run pytest tests/unit -q --cov=packages/core --cov=apps/api --cov=apps/ml-inference --cov=apps/worker --cov-report=term-missing --cov-fail-under=80
 
       - name: Trivy filesystem vulnerability scan
         uses: aquasecurity/trivy-action@v0.36.0
@@ -161,15 +161,7 @@ jobs:
             echo "tests/integration directory not yet populated (Sprint 0 baseline)."
             exit 0
           fi
-          set +e
           uv run pytest tests/integration -q -m integration
-          rc=$?
-          set -e
-          if [ "$rc" -eq 5 ]; then
-            echo "No integration tests collected yet (Sprint 0 baseline)."
-            exit 0
-          fi
-          exit "$rc"
 
   ui-e2e-and-a11y:
     name: UI E2E & WCAG 2.1 AA (Playwright + axe-core)

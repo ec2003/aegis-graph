@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Literal, Self
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -183,7 +183,7 @@ def _validate_postgres_role(
 ) -> None:
     """Reject privileged or mismatched PostgreSQL roles on service connections (I-2)."""
     parsed = urlsplit(database_url.strip())
-    username = (parsed.username or "").strip().lower()
+    username = unquote(parsed.username or "").strip().lower()
     blocked = set(forbidden_roles)
     if not (allow_superuser_in_dev and environment == "development"):
         blocked.add("postgres")
@@ -193,22 +193,91 @@ def _validate_postgres_role(
         )
 
 
+def _validate_non_dev_secret(
+    value: str | SecretStr,
+    *,
+    field_name: str,
+    environment: Environment,
+) -> None:
+    """Reject empty or placeholder credentials in staging/production."""
+    if environment == "development":
+        return
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if raw.strip().lower() in _PLACEHOLDER_SECRETS:
+        raise ValueError(
+            f"{field_name} must be a non-placeholder credential in {environment}."
+        )
+
+
+def _validate_postgres_password(
+    database_url: str,
+    *,
+    field_name: str,
+    environment: Environment,
+) -> None:
+    """Reject empty or placeholder PostgreSQL URL passwords in staging/production."""
+    if environment == "development":
+        return
+    parsed = urlsplit(database_url.strip())
+    password = unquote(parsed.password or "").strip().lower()
+    if password in _PLACEHOLDER_SECRETS:
+        raise ValueError(
+            f"{field_name} must not use an empty or placeholder password in {environment}."
+        )
+
+
+def _validate_non_dev_llm(
+    *,
+    environment: Environment,
+    llm_api_key: SecretStr,
+    embedding_api_key: SecretStr,
+) -> None:
+    if environment == "development":
+        return
+    _validate_non_dev_secret(llm_api_key, field_name="LLM_API_KEY", environment=environment)
+    embed_val = embedding_api_key.get_secret_value().strip().lower()
+    if embed_val and embed_val in _PLACEHOLDER_SECRETS:
+        raise ValueError(
+            f"EMBEDDING_API_KEY must be a non-placeholder credential in {environment}."
+        )
+
+
 def _validate_non_dev_email(
     *,
     environment: Environment,
     email_provider: EmailProvider,
     smtp_use_tls: bool,
+    smtp_user: str,
+    smtp_password: SecretStr,
     email_webhook_url: str,
+    email_webhook_secret: SecretStr,
 ) -> None:
     if environment != "development":
-        if email_provider == "smtp" and not smtp_use_tls:
-            raise ValueError(
-                f"SMTP_USE_TLS must be true in {environment} when EMAIL_PROVIDER='smtp'."
-            )
-        if email_provider == "webhook" and not email_webhook_url.strip().startswith("https://"):
-            raise ValueError(
-                f"EMAIL_WEBHOOK_URL must use https:// in {environment} when "
-                "EMAIL_PROVIDER='webhook'."
+        if email_provider == "smtp":
+            if not smtp_use_tls:
+                raise ValueError(
+                    f"SMTP_USE_TLS must be true in {environment} when EMAIL_PROVIDER='smtp'."
+                )
+            if smtp_user.strip():
+                _validate_non_dev_secret(
+                    smtp_password, field_name="SMTP_PASSWORD", environment=environment
+                )
+            elif smtp_password.get_secret_value().strip().lower() in (
+                _PLACEHOLDER_SECRETS - {""}
+            ):
+                raise ValueError(
+                    f"SMTP_PASSWORD must be a non-placeholder credential in {environment}."
+                )
+        if email_provider == "webhook":
+            if not email_webhook_url.strip().startswith("https://"):
+                raise ValueError(
+                    f"EMAIL_WEBHOOK_URL must use https:// in {environment} when "
+                    "EMAIL_PROVIDER='webhook'."
+                )
+            _validate_non_dev_secret(
+                email_webhook_secret,
+                field_name="EMAIL_WEBHOOK_SECRET",
+                environment=environment,
             )
 
 
@@ -216,14 +285,25 @@ def _validate_non_dev_s3_kms(
     *,
     environment: Environment,
     kms_provider: KmsProvider,
-    audit_kms_key_id: str,
+    s3_access_key: str,
+    s3_secret_key: SecretStr,
+    audit_kms_key_id: str | None = None,
 ) -> None:
     if environment != "development":
         if kms_provider == "local":
             raise ValueError(
                 f"KMS_PROVIDER='local' is allowed ONLY in development, not {environment}."
             )
-        if not audit_kms_key_id.strip():
+        _validate_non_dev_secret(
+            s3_access_key, field_name="S3_ACCESS_KEY", environment=environment
+        )
+        _validate_non_dev_secret(
+            s3_secret_key, field_name="S3_SECRET_KEY", environment=environment
+        )
+        if (
+            audit_kms_key_id is not None
+            and audit_kms_key_id.strip().lower() in _PLACEHOLDER_SECRETS
+        ):
             raise ValueError(
                 f"AUDIT_KMS_KEY_ID is required in {environment} for WORM audit encryption (I-9)."
             )
@@ -262,7 +342,6 @@ class _S3KmsMixin(BaseModel):
     kms_provider: KmsProvider = "local"
     kms_endpoint: str = ""
     kms_key_policy: str = "per-tenant"
-    audit_kms_key_id: str = ""
 
     @field_validator("kms_key_policy")
     @classmethod
@@ -354,9 +433,10 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
     cache_semantic_ttl_seconds: int = Field(default=43200, ge=60)
     cache_semantic_similarity_threshold: float = Field(default=0.96, ge=0.5, le=1.0)
 
-    # Presigned URLs
+    # Presigned URLs & platform WORM audit KMS key (I-9)
     presign_upload_ttl_seconds: int = Field(default=300, ge=30, le=3600)
     presign_parquet_ttl_seconds: int = Field(default=60, ge=10, le=300)
+    audit_kms_key_id: str = ""
 
     # Synchronous ML inference RPC (ADR-0013)
     ml_inference_url: str = "http://localhost:8001"
@@ -433,6 +513,16 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
             environment=self.environment,
             forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
         )
+        _validate_postgres_password(
+            self.database_url,
+            field_name="DATABASE_URL",
+            environment=self.environment,
+        )
+        _validate_non_dev_secret(
+            self.neo4j_password,
+            field_name="NEO4J_PASSWORD",
+            environment=self.environment,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
         _validate_split_redis(self.redis_url, self.redis_auth_url)
@@ -479,13 +569,23 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
+            s3_access_key=self.s3_access_key,
+            s3_secret_key=self.s3_secret_key,
             audit_kms_key_id=self.audit_kms_key_id,
+        )
+        _validate_non_dev_llm(
+            environment=self.environment,
+            llm_api_key=self.llm_api_key,
+            embedding_api_key=self.embedding_api_key,
         )
         _validate_non_dev_email(
             environment=self.environment,
             email_provider=self.email_provider,
             smtp_use_tls=self.smtp_use_tls,
+            smtp_user=self.smtp_user,
+            smtp_password=self.smtp_password,
             email_webhook_url=self.email_webhook_url,
+            email_webhook_secret=self.email_webhook_secret,
         )
 
         for field_name in (
@@ -514,7 +614,8 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
     """Configuration for `rag-worker-ingest` (`queue_heavy`, Docling/VLM ingestion).
 
     Role-scoped to `DATABASE_URL` (`aegis_app`), ephemeral `REDIS_URL`, and `quarantine-clamav`.
-    Explicitly excludes `DATABASE_OUTBOX_URL`, `DATABASE_ADMIN_URL`, and `REDIS_AUTH_URL`.
+    Explicitly excludes `DATABASE_OUTBOX_URL`, `DATABASE_ADMIN_URL`, `REDIS_AUTH_URL`, and
+    `AUDIT_KMS_KEY_ID` (ingestion workers never export WORM audit logs).
     """
 
     database_url: str = "postgresql+asyncpg://aegis_app:change-me@localhost:5432/aegis"
@@ -554,6 +655,11 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
             environment=self.environment,
             forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
         )
+        _validate_postgres_password(
+            self.database_url,
+            field_name="DATABASE_URL",
+            environment=self.environment,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(
             self.celery_broker_url, "CELERY_BROKER_URL", ("redis://", "rediss://")
@@ -561,7 +667,13 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
-            audit_kms_key_id=self.audit_kms_key_id,
+            s3_access_key=self.s3_access_key,
+            s3_secret_key=self.s3_secret_key,
+        )
+        _validate_non_dev_llm(
+            environment=self.environment,
+            llm_api_key=self.llm_api_key,
+            embedding_api_key=self.embedding_api_key,
         )
         for field_name in (
             "llm_model_fast",
@@ -608,6 +720,9 @@ class WorkerOutboxSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGat
     acl_expiry_poll_interval_seconds: int = Field(default=60, ge=5, le=3600)
     reconciler_cron: str = "0 2 * * *"
 
+    # Platform WORM audit KMS key for 7-year security_audit_logs archival (I-9)
+    audit_kms_key_id: str = ""
+
     # Pinned model roles for async opt-in Leiden community summaries (ADR-0004)
     llm_model_fast: str = "openai:gpt-4o-mini-2024-07-18"
     llm_model_synth: str = "openai:gpt-4.1-2025-04-14"
@@ -622,19 +737,39 @@ class WorkerOutboxSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGat
             environment=self.environment,
             forbidden_roles=_OUTBOX_FORBIDDEN_ROLES,
         )
+        _validate_postgres_password(
+            self.database_outbox_url,
+            field_name="DATABASE_OUTBOX_URL",
+            environment=self.environment,
+        )
+        _validate_non_dev_secret(
+            self.neo4j_password,
+            field_name="NEO4J_PASSWORD",
+            environment=self.environment,
+        )
         _validate_non_empty_url(self.redis_url, "REDIS_URL", ("redis://", "rediss://"))
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
         _validate_split_redis(self.redis_url, self.redis_auth_url)
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
+            s3_access_key=self.s3_access_key,
+            s3_secret_key=self.s3_secret_key,
             audit_kms_key_id=self.audit_kms_key_id,
+        )
+        _validate_non_dev_llm(
+            environment=self.environment,
+            llm_api_key=self.llm_api_key,
+            embedding_api_key=self.embedding_api_key,
         )
         _validate_non_dev_email(
             environment=self.environment,
             email_provider=self.email_provider,
             smtp_use_tls=self.smtp_use_tls,
+            smtp_user=self.smtp_user,
+            smtp_password=self.smtp_password,
             email_webhook_url=self.email_webhook_url,
+            email_webhook_secret=self.email_webhook_secret,
         )
         for field_name in ("llm_model_fast", "llm_model_synth", "embedding_model"):
             setattr(
@@ -698,6 +833,7 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
 
     redis_auth_url: str = "redis://localhost:6380/0"
     embedding_dimensions: int = Field(default=1024, ge=64, le=4096)
+    audit_kms_key_id: str = ""
 
     bootstrap_invite_ttl_seconds: int = Field(default=86400, ge=300)
     break_glass_session_ttl_seconds: int = Field(default=3600, ge=300, le=3600)
@@ -713,6 +849,16 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
             forbidden_roles=_ADMIN_CLI_FORBIDDEN_ROLES,
             allow_superuser_in_dev=True,
         )
+        _validate_postgres_password(
+            self.database_admin_url,
+            field_name="DATABASE_ADMIN_URL",
+            environment=self.environment,
+        )
+        _validate_non_dev_secret(
+            self.neo4j_password,
+            field_name="NEO4J_PASSWORD",
+            environment=self.environment,
+        )
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
         if self.dev_seed_admin_enabled and self.environment != "development":
             raise ValueError(
@@ -722,12 +868,17 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,
+            s3_access_key=self.s3_access_key,
+            s3_secret_key=self.s3_secret_key,
             audit_kms_key_id=self.audit_kms_key_id,
         )
         _validate_non_dev_email(
             environment=self.environment,
             email_provider=self.email_provider,
             smtp_use_tls=self.smtp_use_tls,
+            smtp_user=self.smtp_user,
+            smtp_password=self.smtp_password,
             email_webhook_url=self.email_webhook_url,
+            email_webhook_secret=self.email_webhook_secret,
         )
         return self

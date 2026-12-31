@@ -280,6 +280,48 @@ class TestDockerComposeTopology(unittest.TestCase):
             self.assertNotIn("CLAMAV_HOST:", outbox_block)
             self.assertNotIn("- quarantine-net", outbox_block)
 
+    def test_compose_loopback_ports_and_internal_networks(self) -> None:
+        compose_path = REPO_ROOT / "docker" / "docker-compose.yml"
+        compose_text = compose_path.read_text(encoding="utf-8")
+        compose_data = _load_compose_data()
+
+        loopback_only_services = (
+            "postgres",
+            "neo4j",
+            "redis-cache",
+            "redis-auth",
+            "minio",
+            "quarantine-clamav",
+            "mailpit",
+            "langfuse",
+            "rag-ml-inference",
+        )
+
+        if compose_data is not None:
+            services = compose_data["services"]
+            for svc_name in loopback_only_services:
+                ports = services[svc_name].get("ports", [])
+                self.assertTrue(ports, f"{svc_name!r} must publish explicit loopback ports")
+                for mapping in ports:
+                    self.assertTrue(
+                        str(mapping).startswith("127.0.0.1:"),
+                        f"{svc_name!r} port {mapping!r} must bind to 127.0.0.1",
+                    )
+
+            networks = compose_data["networks"]
+            self.assertIs(networks["inference-net"].get("internal"), True)
+            self.assertIs(networks["auth-net"].get("internal"), True)
+            self.assertFalse(networks["quarantine-net"].get("internal", False))
+
+            self.assertEqual(services["rag-ml-inference"].get("networks"), ["inference-net"])
+            self.assertEqual(services["redis-auth"].get("networks"), ["auth-net"])
+        else:
+            blocks = _extract_compose_services_fallback(compose_text)
+            for svc_name in loopback_only_services:
+                self.assertIn("127.0.0.1:", blocks[svc_name])
+            self.assertIn("auth-net:\n    driver: bridge\n    internal: true", compose_text)
+            self.assertIn("inference-net:\n    driver: bridge\n    internal: true", compose_text)
+
 
 class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
     """Verify §6.1 workspace skeletons, Celery bulkheads, K8s policies, and CI workflow."""
@@ -449,8 +491,60 @@ class TestWorkspaceAndInfraSkeletons(unittest.TestCase):
                 self.assertIn("<", spec, f"npm dependency {name!r} must have an upper bound")
 
         nginx_conf = (REPO_ROOT / "apps" / "web" / "nginx.conf").read_text(encoding="utf-8")
-        self.assertIn("location = /v1/metrics", nginx_conf)
-        self.assertIn("return 404;", nginx_conf)
+        block_match = re.search(
+            r"location\s+~\*\s+(\S+)\s*\{\s*return\s+404;\s*\}",
+            nginx_conf,
+        )
+        self.assertIsNotNone(
+            block_match,
+            "nginx.conf must block internal endpoints via a case-insensitive regex returning 404",
+        )
+        assert block_match is not None
+        self.assertEqual(
+            block_match.group(1),
+            r"^/v1/(metrics|docs|openapi\.json)(/|$)",
+        )
+        self.assertNotIn("location ^~ /v1/", nginx_conf)
+
+        blocked_re = re.compile(block_match.group(1), re.IGNORECASE)
+        for blocked_path in (
+            "/v1/metrics",
+            "/v1/metrics/",
+            "/v1/metrics/prometheus",
+            "/v1/METRICS",
+            "/v1/docs",
+            "/v1/docs/",
+            "/v1/docs/oauth2-redirect",
+            "/v1/DOCS/oauth2-redirect",
+            "/v1/openapi.json",
+            "/v1/openapi.json/",
+            "/v1/openapi.json/extra",
+            "/v1/OpenAPI.JSON",
+        ):
+            self.assertIsNotNone(
+                blocked_re.search(blocked_path),
+                f"Expected nginx 404 regex to block {blocked_path!r}",
+            )
+
+        for allowed_path in (
+            "/v1/documents",
+            "/v1/documents/123",
+            "/v1/documents/presign",
+            "/v1/healthz",
+            "/v1/readyz",
+            "/v1/auth/login",
+            "/v1/chat/sessions",
+            "/v1/admin/documents",
+            "/v1/openapiXjson",
+            "/v1/docs-summary",
+            "/v1/metrics-report",
+            "/",
+            "/docs",
+        ):
+            self.assertIsNone(
+                blocked_re.search(allowed_path),
+                f"Expected nginx 404 regex NOT to block {allowed_path!r}",
+            )
 
         web_dockerfile = (REPO_ROOT / "apps" / "web" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("pnpm-lock.yaml", web_dockerfile)

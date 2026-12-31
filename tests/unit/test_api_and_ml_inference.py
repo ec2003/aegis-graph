@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -25,6 +26,11 @@ ALLOWED_CHECK_STATUSES = {"ok", "degraded", "down"}
 def _prod_api_settings(**overrides: Any) -> ApiSettings:
     defaults: dict[str, Any] = {
         "environment": "production",
+        "database_url": "postgresql+asyncpg://aegis_app:prod-db-secret-value@localhost:5432/aegis",
+        "neo4j_password": "prod-neo4j-secret-value",
+        "s3_access_key": "prod-s3-access-key",
+        "s3_secret_key": "prod-s3-secret-value",
+        "llm_api_key": "prod-llm-api-key-value",
         "kms_provider": "aws",
         "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
         "jwt_local_private_key_pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
@@ -112,6 +118,110 @@ async def test_api_readyz_fails_closed_in_production_when_hard_probes_missing() 
             assert body["checks"]["ml_inference"] == "down"
             assert body["checks"]["neo4j"] == "degraded"
             assert body["checks"]["redis_cache"] == "degraded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings_obj",
+    [
+        "unset",
+        None,
+        SimpleNamespace(),
+        SimpleNamespace(environment=""),
+        SimpleNamespace(environment="   "),
+        SimpleNamespace(environment="staging"),
+    ],
+)
+async def test_api_readyz_fails_closed_when_settings_unset_or_non_dev(
+    settings_obj: Any,
+) -> None:
+    app = create_api_app(settings=None)
+    if settings_obj != "unset":
+        app.state.settings = settings_obj
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/readyz")
+        assert resp.status_code == 503
+        assert resp.headers["content-type"].startswith("application/problem+json")
+        body = resp.json()
+        assert body["code"] == "DEGRADED_SERVICE"
+        assert body["status"] == 503
+        assert body["retryable"] is True
+        assert body["checks"] == {
+            "postgres": "down",
+            "redis_auth": "down",
+            "ml_inference": "down",
+            "neo4j": "degraded",
+            "redis_cache": "degraded",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env_value",
+    [None, "", "   ", "production", "staging", "dev", "prod"],
+)
+async def test_api_docs_and_openapi_disabled_when_env_unset_or_non_development(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", env_value)
+
+    app = create_api_app(settings=None)
+    assert app.docs_url is None
+    assert app.openapi_url is None
+    assert app.redoc_url is None
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        docs_resp = await client.get("/v1/docs")
+        openapi_resp = await client.get("/v1/openapi.json")
+        assert docs_resp.status_code == 404
+        assert openapi_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_value", ["development", " DEVELOPMENT "])
+async def test_api_docs_and_openapi_enabled_only_when_explicitly_development(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", env_value)
+    app = create_api_app(settings=None)
+    assert app.docs_url == "/v1/docs"
+    assert app.openapi_url == "/v1/openapi.json"
+    assert app.redoc_url is None
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        docs_resp = await client.get("/v1/docs")
+        openapi_resp = await client.get("/v1/openapi.json")
+        assert docs_resp.status_code == 200
+        assert openapi_resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_api_docs_respect_explicit_settings_over_environment_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    staging_app = create_api_app(_prod_api_settings(environment="staging"))
+    assert staging_app.docs_url is None
+    assert staging_app.openapi_url is None
+
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    dev_app = create_api_app(ApiSettings(_env_file=None, environment="development"))
+    assert dev_app.docs_url == "/v1/docs"
+    assert dev_app.openapi_url == "/v1/openapi.json"
+
+    transport = httpx.ASGITransport(app=staging_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/v1/docs")).status_code == 404
+        assert (await client.get("/v1/openapi.json")).status_code == 404
 
 
 @pytest.mark.asyncio

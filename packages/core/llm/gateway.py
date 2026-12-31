@@ -138,6 +138,67 @@ class KvPrefixBundle:
     prefix_message_count: int
 
 
+_ALLOWED_HISTORY_ROLES: frozenset[str] = frozenset({"user", "assistant"})
+_FORBIDDEN_TOOL_SCHEMA_PARAMS: frozenset[str] = frozenset(
+    {"tenant_id", "role", "roles", "effective_principal_ids"}
+)
+
+
+def _check_schema_params(node: Any, *, tool_name: str) -> None:
+    if not isinstance(node, dict):
+        return
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for param_name, param_schema in props.items():
+            if str(param_name).strip().lower() in _FORBIDDEN_TOOL_SCHEMA_PARAMS:
+                raise ValueError(
+                    f"Tool schema {tool_name!r} must not declare server-injected "
+                    f"security parameter {param_name!r} (I-1)."
+                )
+            _check_schema_params(param_schema, tool_name=tool_name)
+    else:
+        for key, val in node.items():
+            if str(key).strip().lower() in _FORBIDDEN_TOOL_SCHEMA_PARAMS:
+                raise ValueError(
+                    f"Tool schema {tool_name!r} must not declare server-injected "
+                    f"security parameter {key!r} (I-1)."
+                )
+            if isinstance(val, dict):
+                _check_schema_params(val, tool_name=tool_name)
+
+    required = node.get("required")
+    if isinstance(required, list):
+        for req_name in required:
+            if str(req_name).strip().lower() in _FORBIDDEN_TOOL_SCHEMA_PARAMS:
+                raise ValueError(
+                    f"Tool schema {tool_name!r} must not require server-injected "
+                    f"security parameter {req_name!r} (I-1)."
+                )
+
+    items = node.get("items")
+    if isinstance(items, dict):
+        _check_schema_params(items, tool_name=tool_name)
+    for combiner in ("anyOf", "oneOf", "allOf"):
+        sub_list = node.get(combiner)
+        if isinstance(sub_list, list):
+            for sub in sub_list:
+                _check_schema_params(sub, tool_name=tool_name)
+
+
+def _validate_tool_schemas(tool_schemas: Sequence[dict[str, Any]]) -> None:
+    """Reject LLM tool schemas declaring server-injected security parameters (I-1)."""
+    for tool in tool_schemas:
+        fn_block = tool.get("function") if isinstance(tool.get("function"), dict) else None
+        tool_name = str(
+            tool.get("name") or (fn_block.get("name") if fn_block else None) or "<unnamed>"
+        )
+        for schema_key in ("parameters", "input_schema"):
+            if schema_key in tool:
+                _check_schema_params(tool[schema_key], tool_name=tool_name)
+            if fn_block is not None and schema_key in fn_block:
+                _check_schema_params(fn_block[schema_key], tool_name=tool_name)
+
+
 def assemble_kv_prefix_messages(
     *,
     system_instructions: str,
@@ -157,6 +218,7 @@ def assemble_kv_prefix_messages(
     """
     prefix_blocks: list[str] = [system_instructions.strip()]
     if tool_schemas:
+        _validate_tool_schemas(tool_schemas)
         serialized_tools = json.dumps(list(tool_schemas), sort_keys=True, separators=(",", ":"))
         prefix_blocks.append(f"## Tool Schemas\n{serialized_tools}")
     if ontology_definition:
@@ -170,9 +232,14 @@ def assemble_kv_prefix_messages(
 
     if conversation_history:
         for turn in conversation_history:
-            role = turn.get("role", "user")
+            raw_role = turn.get("role")
+            if not isinstance(raw_role, str) or raw_role not in _ALLOWED_HISTORY_ROLES:
+                raise ValueError(
+                    "conversation_history turns must have role 'user' or 'assistant'; "
+                    f"got {raw_role!r} (I-4)."
+                )
             content = turn.get("content", "")
-            messages.append({"role": role, "content": content})
+            messages.append({"role": raw_role, "content": content})
 
     volatile_parts: list[str] = []
     if spotlighted_evidence:
@@ -287,12 +354,12 @@ class LLMGatewayConfig:
 
     environment: Environment = "development"
     llm_provider: LlmProvider = "openai"
-    llm_api_key: str = "change-me"
+    llm_api_key: str = field(default="change-me", repr=False)
     llm_base_url: str = ""
     llm_request_timeout_seconds: int = 120
     llm_zero_data_retention: bool = True
     embedding_provider: str = ""
-    embedding_api_key: str = ""
+    embedding_api_key: str = field(default="", repr=False)
     embedding_dimensions: int = 1024
     tenant_tpm_limit: int = 100_000
     tenant_rpm_limit: int = 600

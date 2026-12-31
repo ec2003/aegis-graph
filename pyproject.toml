@@ -59,6 +59,9 @@ target-version = "py312"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "integration: Tier 2 Testcontainers integration tests",
+]
 
 [tool.mypy]
 python_version = "3.12"

@@ -28,6 +28,11 @@ def _prod_api_kwargs(env: str = "production") -> dict[str, object]:
     digests = _prod_digests()
     return {
         "environment": env,
+        "database_url": "postgresql+asyncpg://aegis_app:prod-db-secret-key@db:5432/aegis",
+        "neo4j_password": "prod-neo4j-secret-value",
+        "s3_access_key": "AKIAEXAMPLEPRODKEY",
+        "s3_secret_key": "prod-s3-secret-key-value",
+        "llm_api_key": "sk-prod-llm-secret-value",
         "kms_provider": "aws",
         "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
         "jwt_local_private_key_pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
@@ -36,6 +41,44 @@ def _prod_api_kwargs(env: str = "production") -> dict[str, object]:
         "auth_cookie_secure": True,
         "nli_model": digests["nli_model"],
         "reranker_model": digests["reranker_model"],
+    }
+
+
+def _prod_ingest_kwargs(env: str = "production") -> dict[str, object]:
+    return {
+        "environment": env,
+        "database_url": "postgresql+asyncpg://aegis_app:prod-db-secret-key@db:5432/aegis",
+        "s3_access_key": "AKIAEXAMPLEPRODKEY",
+        "s3_secret_key": "prod-s3-secret-key-value",
+        "llm_api_key": "sk-prod-llm-secret-value",
+        "kms_provider": "aws",
+    }
+
+
+def _prod_outbox_kwargs(env: str = "production") -> dict[str, object]:
+    return {
+        "environment": env,
+        "database_outbox_url": (
+            "postgresql+asyncpg://aegis_outbox_relay:prod-outbox-secret@db:5432/aegis"
+        ),
+        "neo4j_password": "prod-neo4j-secret-value",
+        "s3_access_key": "AKIAEXAMPLEPRODKEY",
+        "s3_secret_key": "prod-s3-secret-key-value",
+        "llm_api_key": "sk-prod-llm-secret-value",
+        "kms_provider": "aws",
+        "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
+    }
+
+
+def _prod_admin_cli_kwargs(env: str = "production") -> dict[str, object]:
+    return {
+        "environment": env,
+        "database_admin_url": "postgresql+asyncpg://aegis_admin:prod-admin-secret@db:5432/aegis",
+        "neo4j_password": "prod-neo4j-secret-value",
+        "s3_access_key": "AKIAEXAMPLEPRODKEY",
+        "s3_secret_key": "prod-s3-secret-key-value",
+        "kms_provider": "aws",
+        "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
     }
 
 
@@ -68,8 +111,9 @@ def test_role_scoped_database_and_redis_urls_are_strictly_separated() -> None:
     ml = MlInferenceSettings(_env_file=None)
     cli = AdminCliSettings(_env_file=None)
 
-    # Role-scoped DB URLs
+    # Role-scoped DB URLs and WORM audit key separation
     assert hasattr(api, "database_url")
+    assert hasattr(api, "audit_kms_key_id")
     assert not hasattr(api, "database_outbox_url")
     assert not hasattr(api, "database_admin_url")
 
@@ -77,8 +121,10 @@ def test_role_scoped_database_and_redis_urls_are_strictly_separated() -> None:
     assert not hasattr(ingest, "database_outbox_url")
     assert not hasattr(ingest, "database_admin_url")
     assert not hasattr(ingest, "redis_auth_url")
+    assert not hasattr(ingest, "audit_kms_key_id")
 
     assert hasattr(outbox, "database_outbox_url")
+    assert hasattr(outbox, "audit_kms_key_id")
     assert not hasattr(outbox, "database_url")
     assert not hasattr(outbox, "database_admin_url")
 
@@ -89,6 +135,7 @@ def test_role_scoped_database_and_redis_urls_are_strictly_separated() -> None:
 
     assert hasattr(cli, "database_admin_url")
     assert hasattr(cli, "redis_auth_url")
+    assert hasattr(cli, "audit_kms_key_id")
     assert not hasattr(cli, "database_url")
     assert not hasattr(cli, "database_outbox_url")
 
@@ -129,14 +176,10 @@ def test_dev_seed_admin_forbidden_outside_development(env: str) -> None:
     with pytest.raises(ValidationError, match="DEV_SEED_ADMIN_ENABLED"):
         ApiSettings(_env_file=None, **kwargs)
 
+    cli_kwargs = _prod_admin_cli_kwargs(env)
+    cli_kwargs["dev_seed_admin_enabled"] = True
     with pytest.raises(ValidationError, match="DEV_SEED_ADMIN_ENABLED"):
-        AdminCliSettings(
-            _env_file=None,
-            environment=env,
-            kms_provider="aws",
-            audit_kms_key_id="arn:aws:kms:us-east-1:123456789012:key/audit-key",
-            dev_seed_admin_enabled=True,
-        )
+        AdminCliSettings(_env_file=None, **cli_kwargs)
 
 
 def test_dev_seed_admin_allowed_in_development() -> None:
@@ -213,8 +256,10 @@ def test_kms_provider_and_webhook_email_guards() -> None:
             email_webhook_secret="secret-token",
         )
 
+    ingest_kwargs = _prod_ingest_kwargs("production")
+    ingest_kwargs["kms_provider"] = "local"
     with pytest.raises(ValidationError, match="KMS_PROVIDER"):
-        WorkerIngestSettings(_env_file=None, environment="production", kms_provider="local")
+        WorkerIngestSettings(_env_file=None, **ingest_kwargs)
 
 
 @pytest.mark.parametrize(
@@ -301,3 +346,320 @@ def test_worker_cli_url_role_embedding_and_origin_validation() -> None:
 def test_validate_model_pin_edge_cases(bad_pin: str, env: str) -> None:
     with pytest.raises(ValueError):
         validate_model_pin(bad_pin, role="LLM_MODEL_FAST", environment=env)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "encoded_role",
+    [
+        "aegis%5Fadmin",
+        "AEGIS%5fADMIN",
+        "%61egis%5Fadmin",
+        "aegis%5Fmigrator",
+        "aegis%5Foutbox%5Frelay",
+        "%20aegis%5Fadmin%20",
+    ],
+)
+def test_postgres_role_rejects_url_encoded_bypass_on_api_and_ingest(encoded_role: str) -> None:
+    url = f"postgresql+asyncpg://{encoded_role}:real-secret@db:5432/aegis"
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        ApiSettings(_env_file=None, database_url=url)
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        WorkerIngestSettings(_env_file=None, database_url=url)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_postgres_role_rejects_url_encoded_superuser_and_mismatched_roles(env: str) -> None:
+    api_kwargs = _prod_api_kwargs(env)
+    api_kwargs["database_url"] = "postgresql+asyncpg://%70ostgres:real-secret@db:5432/aegis"
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        ApiSettings(_env_file=None, **api_kwargs)
+
+    outbox_kwargs = _prod_outbox_kwargs(env)
+    outbox_kwargs["database_outbox_url"] = (
+        "postgresql+asyncpg://aegis%5Fapp:real-secret@db:5432/aegis"
+    )
+    with pytest.raises(ValidationError, match="DATABASE_OUTBOX_URL"):
+        WorkerOutboxSettings(_env_file=None, **outbox_kwargs)
+
+    cli_kwargs = _prod_admin_cli_kwargs(env)
+    cli_kwargs["database_admin_url"] = (
+        "postgresql+asyncpg://aegis%5Foutbox%5Frelay:real-secret@db:5432/aegis"
+    )
+    with pytest.raises(ValidationError, match="DATABASE_ADMIN_URL"):
+        AdminCliSettings(_env_file=None, **cli_kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize(
+    ("field_name", "bad_value", "expected_match"),
+    [
+        ("llm_api_key", "change-me", "LLM_API_KEY"),
+        ("llm_api_key", "  CHANGE-ME  ", "LLM_API_KEY"),
+        ("llm_api_key", "minioadmin", "LLM_API_KEY"),
+        ("llm_api_key", "", "LLM_API_KEY"),
+        ("embedding_api_key", "change-me", "EMBEDDING_API_KEY"),
+        ("embedding_api_key", "minioadmin", "EMBEDDING_API_KEY"),
+        ("neo4j_password", "change-me", "NEO4J_PASSWORD"),
+        ("neo4j_password", "MINIOADMIN", "NEO4J_PASSWORD"),
+        ("neo4j_password", "   ", "NEO4J_PASSWORD"),
+        ("s3_access_key", "minioadmin", "S3_ACCESS_KEY"),
+        ("s3_access_key", "  MinioAdmin  ", "S3_ACCESS_KEY"),
+        ("s3_access_key", "change-me", "S3_ACCESS_KEY"),
+        ("s3_access_key", "", "S3_ACCESS_KEY"),
+        ("s3_secret_key", "minioadmin", "S3_SECRET_KEY"),
+        ("s3_secret_key", "CHANGE-ME", "S3_SECRET_KEY"),
+        ("s3_secret_key", "", "S3_SECRET_KEY"),
+        ("audit_kms_key_id", "change-me", "AUDIT_KMS_KEY_ID"),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:change-me@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:CHANGE-ME@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:change%2Dme@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:%20change-me%20@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:minioadmin@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+    ],
+)
+def test_api_rejects_placeholder_credentials_in_staging_and_production(
+    env: str, field_name: str, bad_value: str, expected_match: str
+) -> None:
+    kwargs = _prod_api_kwargs(env)
+    kwargs[field_name] = bad_value
+    with pytest.raises(ValidationError, match=expected_match):
+        ApiSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_worker_ingest_succeeds_without_audit_kms_key_and_rejects_placeholders(
+    env: str,
+) -> None:
+    # WorkerIngestSettings does not export WORM audit logs, so AUDIT_KMS_KEY_ID is not required.
+    valid = WorkerIngestSettings(_env_file=None, **_prod_ingest_kwargs(env))
+    assert valid.environment == env
+    assert not hasattr(valid, "audit_kms_key_id")
+
+    # Even if AUDIT_KMS_KEY_ID is set in the environment, extra="ignore" handles it cleanly.
+    also_valid = WorkerIngestSettings(
+        _env_file=None, **_prod_ingest_kwargs(env), audit_kms_key_id=""
+    )
+    assert also_valid.environment == env
+
+    for field_name, bad_value, match in (
+        ("llm_api_key", "change-me", "LLM_API_KEY"),
+        ("s3_access_key", "minioadmin", "S3_ACCESS_KEY"),
+        ("s3_secret_key", "minioadmin", "S3_SECRET_KEY"),
+        (
+            "database_url",
+            "postgresql+asyncpg://aegis_app:change%2Dme@db:5432/aegis",
+            "DATABASE_URL",
+        ),
+    ):
+        kwargs = _prod_ingest_kwargs(env)
+        kwargs[field_name] = bad_value
+        with pytest.raises(ValidationError, match=match):
+            WorkerIngestSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_worker_outbox_and_admin_cli_reject_placeholders_and_require_audit_kms_key(
+    env: str,
+) -> None:
+    valid_outbox = WorkerOutboxSettings(_env_file=None, **_prod_outbox_kwargs(env))
+    assert valid_outbox.environment == env
+
+    for field_name, bad_value, match in (
+        ("llm_api_key", "change-me", "LLM_API_KEY"),
+        ("neo4j_password", "change-me", "NEO4J_PASSWORD"),
+        ("s3_access_key", "minioadmin", "S3_ACCESS_KEY"),
+        ("s3_secret_key", "minioadmin", "S3_SECRET_KEY"),
+        ("audit_kms_key_id", "", "AUDIT_KMS_KEY_ID"),
+        (
+            "database_outbox_url",
+            "postgresql+asyncpg://aegis_outbox_relay:change%2Dme@db:5432/aegis",
+            "DATABASE_OUTBOX_URL",
+        ),
+    ):
+        kwargs = _prod_outbox_kwargs(env)
+        kwargs[field_name] = bad_value
+        with pytest.raises(ValidationError, match=match):
+            WorkerOutboxSettings(_env_file=None, **kwargs)
+
+    valid_cli = AdminCliSettings(_env_file=None, **_prod_admin_cli_kwargs(env))
+    assert valid_cli.environment == env
+
+    for field_name, bad_value, match in (
+        ("neo4j_password", "change-me", "NEO4J_PASSWORD"),
+        ("s3_access_key", "minioadmin", "S3_ACCESS_KEY"),
+        ("s3_secret_key", "minioadmin", "S3_SECRET_KEY"),
+        ("audit_kms_key_id", "", "AUDIT_KMS_KEY_ID"),
+        (
+            "database_admin_url",
+            "postgresql+asyncpg://aegis_admin:change%2Dme@db:5432/aegis",
+            "DATABASE_ADMIN_URL",
+        ),
+    ):
+        kwargs = _prod_admin_cli_kwargs(env)
+        kwargs[field_name] = bad_value
+        with pytest.raises(ValidationError, match=match):
+            AdminCliSettings(_env_file=None, **kwargs)
+
+
+def test_development_allows_default_placeholder_credentials() -> None:
+    api = ApiSettings(_env_file=None, environment="development")
+    ingest = WorkerIngestSettings(_env_file=None, environment="development")
+    outbox = WorkerOutboxSettings(_env_file=None, environment="development")
+    cli = AdminCliSettings(_env_file=None, environment="development")
+
+    assert api.llm_api_key.get_secret_value() == "change-me"
+    assert api.neo4j_password.get_secret_value() == "change-me"
+    assert api.s3_access_key == "minioadmin"
+    assert ingest.s3_secret_key.get_secret_value() == "minioadmin"
+    assert outbox.neo4j_password.get_secret_value() == "change-me"
+    assert cli.neo4j_password.get_secret_value() == "change-me"
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize("bad_secret", ["change-me", "  CHANGE-ME  ", "minioadmin", "MINIOADMIN"])
+def test_email_webhook_and_smtp_reject_placeholder_secrets_in_staging_and_production(
+    env: str, bad_secret: str
+) -> None:
+    for settings_cls, builder in (
+        (ApiSettings, _prod_api_kwargs),
+        (WorkerOutboxSettings, _prod_outbox_kwargs),
+        (AdminCliSettings, _prod_admin_cli_kwargs),
+    ):
+        webhook_kwargs = builder(env)
+        webhook_kwargs.update(
+            {
+                "email_provider": "webhook",
+                "email_webhook_url": "https://hooks.example.test/email",
+                "email_webhook_secret": bad_secret,
+            }
+        )
+        with pytest.raises(ValidationError, match="EMAIL_WEBHOOK_SECRET"):
+            settings_cls(_env_file=None, **webhook_kwargs)
+
+        smtp_kwargs = builder(env)
+        smtp_kwargs.update(
+            {
+                "email_provider": "smtp",
+                "smtp_use_tls": True,
+                "smtp_user": "mailer@aegisgraph.internal",
+                "smtp_password": bad_secret,
+            }
+        )
+        with pytest.raises(ValidationError, match="SMTP_PASSWORD"):
+            settings_cls(_env_file=None, **smtp_kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_email_smtp_empty_password_rejected_when_user_set_and_valid_creds_accepted(
+    env: str,
+) -> None:
+    # Empty SMTP password fails when smtp_user is configured.
+    api_bad = _prod_api_kwargs(env)
+    api_bad.update(
+        {
+            "email_provider": "smtp",
+            "smtp_use_tls": True,
+            "smtp_user": "mailer@aegisgraph.internal",
+            "smtp_password": "",
+        }
+    )
+    with pytest.raises(ValidationError, match="SMTP_PASSWORD"):
+        ApiSettings(_env_file=None, **api_bad)
+
+    # Placeholder SMTP password fails even if smtp_user is unset.
+    api_bad_no_user = _prod_api_kwargs(env)
+    api_bad_no_user.update(
+        {
+            "email_provider": "smtp",
+            "smtp_use_tls": True,
+            "smtp_user": "",
+            "smtp_password": "change-me",
+        }
+    )
+    with pytest.raises(ValidationError, match="SMTP_PASSWORD"):
+        ApiSettings(_env_file=None, **api_bad_no_user)
+
+    # Valid non-placeholder webhook and SMTP credentials succeed.
+    api_webhook = _prod_api_kwargs(env)
+    api_webhook.update(
+        {
+            "email_provider": "webhook",
+            "email_webhook_url": "https://hooks.example.test/email",
+            "email_webhook_secret": "real-hmac-webhook-secret",
+        }
+    )
+    assert ApiSettings(_env_file=None, **api_webhook).email_provider == "webhook"
+
+    api_smtp_auth = _prod_api_kwargs(env)
+    api_smtp_auth.update(
+        {
+            "email_provider": "smtp",
+            "smtp_use_tls": True,
+            "smtp_user": "mailer@aegisgraph.internal",
+            "smtp_password": "real-smtp-password",
+        }
+    )
+    assert ApiSettings(_env_file=None, **api_smtp_auth).email_provider == "smtp"
+
+    # Unauthenticated internal TLS SMTP relay (empty user & empty password) succeeds.
+    api_smtp_relay = _prod_api_kwargs(env)
+    api_smtp_relay.update(
+        {
+            "email_provider": "smtp",
+            "smtp_use_tls": True,
+            "smtp_user": "",
+            "smtp_password": "",
+        }
+    )
+    assert ApiSettings(_env_file=None, **api_smtp_relay).email_provider == "smtp"
+
+
+def test_email_placeholder_secrets_allowed_in_development() -> None:
+    dev_webhook = ApiSettings(
+        _env_file=None,
+        environment="development",
+        email_provider="webhook",
+        email_webhook_url="http://localhost:9999/email",
+        email_webhook_secret="change-me",
+    )
+    assert dev_webhook.email_provider == "webhook"
+
+    dev_smtp = ApiSettings(
+        _env_file=None,
+        environment="development",
+        email_provider="smtp",
+        smtp_use_tls=False,
+        smtp_user="dev-mailer",
+        smtp_password="change-me",
+    )
+    assert dev_smtp.email_provider == "smtp"

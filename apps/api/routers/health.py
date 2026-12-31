@@ -40,9 +40,12 @@ async def readyz(request: Request) -> JSONResponse:
     status="degraded" and degradation_tier="bm25" so Kubernetes keeps pods routable.
     Check values strictly conform to openapi.yaml ReadyzResponse.checks (`ok | degraded | down`).
     """
-    probes: dict[str, ProbeFn] = getattr(request.app.state, "readiness_probes", {})
+    probes: dict[str, ProbeFn] = getattr(request.app.state, "readiness_probes", None) or {}
     settings: Any = getattr(request.app.state, "settings", None)
-    environment: str = str(getattr(settings, "environment", "development"))
+    raw_env: Any = getattr(settings, "environment", None)
+    environment: str = (
+        str(raw_env).strip().lower() if raw_env is not None else ""
+    ) or "production"
 
     checks: dict[str, str] = {}
     hard_failed: list[str] = []
