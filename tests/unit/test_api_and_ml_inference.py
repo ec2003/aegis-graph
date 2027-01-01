@@ -23,6 +23,17 @@ VALID_TRACEPARENT = f"00-{VALID_TRACE_ID}-00f067aa0ba902b7-01"
 ALLOWED_CHECK_STATUSES = {"ok", "degraded", "down"}
 
 
+SYNTHETIC_TEST_PEM = (
+    "-----BEGIN PRIVATE KEY-----\n"
+    "SYNTHETIC_TEST_ONLY_ED25519_KEY_MATERIAL_NOT_A_REAL_SECRET\n"
+    "-----END PRIVATE KEY-----"
+)
+SYNTHETIC_TEST_JWKS = (
+    '{"keys":[{"kty":"OKP","crv":"Ed25519","use":"sig",'
+    '"kid":"2026-12-primary","x":"SYNTHETIC_TEST_PUBLIC_KEY_MATERIAL"}]}'
+)
+
+
 def _prod_api_settings(**overrides: Any) -> ApiSettings:
     defaults: dict[str, Any] = {
         "environment": "production",
@@ -33,10 +44,12 @@ def _prod_api_settings(**overrides: Any) -> ApiSettings:
         "llm_api_key": "prod-llm-api-key-value",
         "kms_provider": "aws",
         "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
-        "jwt_local_private_key_pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
-        "jwt_local_public_jwks_json": '{"keys":[{"kty":"OKP","kid":"2026-12-primary"}]}',
+        "jwt_local_private_key_pem": SYNTHETIC_TEST_PEM,
+        "jwt_local_public_jwks_json": SYNTHETIC_TEST_JWKS,
         "auth_hmac_pepper": "super-secret-prod-pepper-value",
         "auth_cookie_secure": True,
+        "cors_allowed_origins": "https://app.aegisgraph.example",
+        "oidc_allowed_redirect_origins": "https://app.aegisgraph.example",
         "nli_model": f"local:deberta-v3-large-mnli-fever-anli@sha256:{VALID_SHA}",
         "reranker_model": f"local:bge-reranker-v2-m3@sha256:{VALID_SHA}",
     }

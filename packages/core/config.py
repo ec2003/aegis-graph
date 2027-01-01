@@ -8,6 +8,8 @@ DuckDB isolation and v1 microVM deferral by ADR-0010.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
 from typing import Literal, Self
 from urllib.parse import unquote, urlsplit
@@ -141,13 +143,25 @@ def validate_model_pin(
 
 
 _PLACEHOLDER_SECRETS: frozenset[str] = frozenset({"", "change-me", "minioadmin"})
+_SUPERUSER_ROLES: frozenset[str] = frozenset(
+    {"postgres", "rdsadmin", "cloudsqlsuperuser", "root"}
+)
+_API_INGEST_ALLOWED_ROLES: frozenset[str] = frozenset({"aegis_app"})
+_OUTBOX_ALLOWED_ROLES: frozenset[str] = frozenset({"aegis_outbox_relay"})
+_ADMIN_CLI_ALLOWED_ROLES: frozenset[str] = frozenset({"aegis_admin"})
 _API_INGEST_FORBIDDEN_ROLES: frozenset[str] = frozenset(
     {"aegis_admin", "aegis_migrator", "aegis_outbox_relay"}
 )
 _OUTBOX_FORBIDDEN_ROLES: frozenset[str] = frozenset(
     {"aegis_admin", "aegis_migrator", "aegis_app"}
 )
-_ADMIN_CLI_FORBIDDEN_ROLES: frozenset[str] = frozenset({"aegis_app", "aegis_outbox_relay"})
+_ADMIN_CLI_FORBIDDEN_ROLES: frozenset[str] = frozenset(
+    {"aegis_app", "aegis_outbox_relay", "aegis_migrator"}
+)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"^-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s+\S[\s\S]*?\s+-----END \1-----$"
+)
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
 
 
 def _validate_non_empty_url(value: str, field_name: str, expected_prefixes: tuple[str, ...]) -> str:
@@ -183,18 +197,27 @@ def _validate_postgres_role(
     *,
     field_name: str,
     environment: Environment,
+    allowed_roles: frozenset[str],
     forbidden_roles: frozenset[str],
-    allow_superuser_in_dev: bool = True,
 ) -> None:
-    """Reject privileged or mismatched PostgreSQL roles on service connections (I-2)."""
+    """Reject empty, privileged, or mismatched PostgreSQL roles on service connections (I-2)."""
     parsed = urlsplit(database_url.strip())
     username = unquote(parsed.username or "").strip().lower()
-    blocked = set(forbidden_roles)
-    if not (allow_superuser_in_dev and environment == "development"):
-        blocked.add("postgres")
+    if not username:
+        raise ValueError(
+            f"{field_name} must specify an explicit PostgreSQL role username in "
+            f"{environment} (I-2)."
+        )
+    blocked = set(forbidden_roles) | _SUPERUSER_ROLES
     if username in blocked:
         raise ValueError(
             f"{field_name} must not use PostgreSQL role {username!r} in {environment} (I-2)."
+        )
+    if environment != "development" and username not in allowed_roles:
+        expected = ", ".join(sorted(allowed_roles))
+        raise ValueError(
+            f"{field_name} must use an allowlisted PostgreSQL role ({expected}) in "
+            f"{environment}; got {username!r} (I-2)."
         )
 
 
@@ -212,6 +235,122 @@ def _validate_non_dev_secret(
         raise ValueError(
             f"{field_name} must be a non-placeholder credential in {environment}."
         )
+
+
+def _validate_jwt_private_key_pem(
+    value: SecretStr,
+    *,
+    environment: Environment,
+) -> None:
+    """Validate non-placeholder PEM private key structure in staging/production (ADR-0012)."""
+    if environment == "development":
+        return
+    _validate_non_dev_secret(
+        value,
+        field_name="JWT_LOCAL_PRIVATE_KEY_PEM",
+        environment=environment,
+    )
+    pem = value.get_secret_value().strip()
+    if not _PEM_PRIVATE_KEY_RE.fullmatch(pem):
+        raise ValueError(
+            "JWT_LOCAL_PRIVATE_KEY_PEM must be a valid PEM private key block "
+            f"('-----BEGIN ... PRIVATE KEY-----' ... '-----END ... PRIVATE KEY-----') "
+            f"in {environment} (ADR-0012)."
+        )
+
+
+def _validate_jwt_public_jwks_json(
+    value: str,
+    *,
+    environment: Environment,
+) -> None:
+    """Validate non-placeholder JSON JWKS object with a non-empty 'keys' list."""
+    if environment == "development":
+        return
+    _validate_non_dev_secret(
+        value,
+        field_name="JWT_LOCAL_PUBLIC_JWKS_JSON",
+        environment=environment,
+    )
+    try:
+        parsed = json.loads(value.strip())
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"JWT_LOCAL_PUBLIC_JWKS_JSON must be valid JSON in {environment} (ADR-0012)."
+        ) from exc
+    keys = parsed.get("keys") if isinstance(parsed, dict) else None
+    if (
+        not isinstance(parsed, dict)
+        or not isinstance(keys, list)
+        or len(keys) == 0
+        or not all(isinstance(k, dict) for k in keys)
+    ):
+        raise ValueError(
+            "JWT_LOCAL_PUBLIC_JWKS_JSON must be a JSON object with a non-empty 'keys' "
+            f"list of JWK objects in {environment} (ADR-0012)."
+        )
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253:
+        return False
+    if ":" in hostname:
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            return False
+        return True
+    return all(_HOSTNAME_LABEL_RE.fullmatch(label) is not None for label in hostname.split("."))
+
+
+def _validate_non_dev_origins(
+    origins: list[str],
+    *,
+    field_name: str,
+    environment: Environment,
+) -> None:
+    """Require non-empty strict https:// origin list with valid hostnames and no wildcards."""
+    if environment == "development":
+        return
+    if not origins:
+        raise ValueError(
+            f"{field_name} must contain at least one explicit https:// origin in {environment}."
+        )
+    for origin in origins:
+        if "*" in origin:
+            raise ValueError(
+                f"{field_name} must not contain wildcard '*' in {environment}; got {origin!r}."
+            )
+        if any(ch.isspace() for ch in origin):
+            raise ValueError(
+                f"{field_name} must not contain whitespace within an origin in {environment}; "
+                f"got {origin!r}."
+            )
+        try:
+            parsed = urlsplit(origin)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} contains an invalid origin URL in {environment}: {origin!r}."
+            ) from exc
+        if (
+            not origin.startswith("https://")
+            or parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.netloc.endswith(":")
+            or parsed.username is not None
+            or parsed.password is not None
+            or not _is_valid_hostname(parsed.hostname or "")
+            or (port is not None and port == 0)
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                f"{field_name} entries must be bare https:// origins (scheme + host[:port] "
+                f"with no path, query, fragment, userinfo, or wildcard) in {environment}; "
+                f"got {origin!r}."
+            )
 
 
 def _validate_postgres_password(
@@ -516,6 +655,7 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
             self.database_url,
             field_name="DATABASE_URL",
             environment=self.environment,
+            allowed_roles=_API_INGEST_ALLOWED_ROLES,
             forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
         )
         _validate_postgres_password(
@@ -538,32 +678,33 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
                 "and microVM execution are forbidden in v1 (ADR-0010)."
             )
 
-        if self.environment in ("staging", "production"):
-            if not self.auth_cookie_secure:
-                raise ValueError(
-                    f"AUTH_COOKIE_SECURE must be true in {self.environment} (ADR-0012)."
-                )
-            if not self.jwt_local_private_key_pem.get_secret_value().strip():
-                raise ValueError(
-                    f"JWT_LOCAL_PRIVATE_KEY_PEM is required in {self.environment} (ADR-0012)."
-                )
-            if not self.jwt_local_public_jwks_json.strip():
-                raise ValueError(
-                    f"JWT_LOCAL_PUBLIC_JWKS_JSON is required in {self.environment} (ADR-0012)."
-                )
-            if self.auth_hmac_pepper.get_secret_value().strip().lower() in _PLACEHOLDER_SECRETS:
-                raise ValueError(
-                    f"AUTH_HMAC_PEPPER must be a non-placeholder secret in {self.environment}."
-                )
-            if "*" in self.cors_allowed_origins_list:
-                raise ValueError(
-                    f"CORS_ALLOWED_ORIGINS must not contain wildcard '*' in {self.environment}."
-                )
-            if "*" in self.oidc_allowed_redirect_origins_list:
-                raise ValueError(
-                    "OIDC_ALLOWED_REDIRECT_ORIGINS must not contain wildcard '*' in "
-                    f"{self.environment}."
-                )
+        if self.environment in ("staging", "production") and not self.auth_cookie_secure:
+            raise ValueError(
+                f"AUTH_COOKIE_SECURE must be true in {self.environment} (ADR-0012)."
+            )
+        _validate_jwt_private_key_pem(
+            self.jwt_local_private_key_pem,
+            environment=self.environment,
+        )
+        _validate_jwt_public_jwks_json(
+            self.jwt_local_public_jwks_json,
+            environment=self.environment,
+        )
+        _validate_non_dev_secret(
+            self.auth_hmac_pepper,
+            field_name="AUTH_HMAC_PEPPER",
+            environment=self.environment,
+        )
+        _validate_non_dev_origins(
+            self.cors_allowed_origins_list,
+            field_name="CORS_ALLOWED_ORIGINS",
+            environment=self.environment,
+        )
+        _validate_non_dev_origins(
+            self.oidc_allowed_redirect_origins_list,
+            field_name="OIDC_ALLOWED_REDIRECT_ORIGINS",
+            environment=self.environment,
+        )
 
         if self.dev_seed_admin_enabled and self.environment != "development":
             raise ValueError(
@@ -658,6 +799,7 @@ class WorkerIngestSettings(_BaseAegisSettings, _S3KmsMixin, _LlmGatewayMixin):
             self.database_url,
             field_name="DATABASE_URL",
             environment=self.environment,
+            allowed_roles=_API_INGEST_ALLOWED_ROLES,
             forbidden_roles=_API_INGEST_FORBIDDEN_ROLES,
         )
         _validate_postgres_password(
@@ -743,6 +885,7 @@ class WorkerOutboxSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGat
             self.database_outbox_url,
             field_name="DATABASE_OUTBOX_URL",
             environment=self.environment,
+            allowed_roles=_OUTBOX_ALLOWED_ROLES,
             forbidden_roles=_OUTBOX_FORBIDDEN_ROLES,
         )
         _validate_postgres_password(
@@ -870,8 +1013,8 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
             self.database_admin_url,
             field_name="DATABASE_ADMIN_URL",
             environment=self.environment,
+            allowed_roles=_ADMIN_CLI_ALLOWED_ROLES,
             forbidden_roles=_ADMIN_CLI_FORBIDDEN_ROLES,
-            allow_superuser_in_dev=True,
         )
         _validate_postgres_password(
             self.database_admin_url,

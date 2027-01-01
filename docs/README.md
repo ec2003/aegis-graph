@@ -1,6 +1,8 @@
 # AegisGraph Documentation Index
 
-> **Status:** Design Baseline v1.0 — NOT IMPLEMENTED · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-28
+> **Status:** Design Baseline v1.0 — Sprint 0 Scaffolded · **Owner:** Platform Engineering · **Last reviewed:** 2026-12-30
+>
+> Sprint 0 scaffolding (`WBS 1.2.3`, `1.2.5`, `1.2.6`) is complete; domain runtime pipelines remain not implemented (see [Roadmap](../README.md#roadmap)).
 
 This directory is the **single entry point** to the AegisGraph documentation suite. Read this
 page first. It tells you what each document owns, in what order to read them, and the rules

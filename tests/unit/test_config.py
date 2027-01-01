@@ -6,6 +6,7 @@ import pytest
 from core.config import (
     AdminCliSettings,
     ApiSettings,
+    Environment,
     MlInferenceSettings,
     WorkerIngestSettings,
     WorkerOutboxSettings,
@@ -14,6 +15,15 @@ from core.config import (
 from pydantic import ValidationError
 
 VALID_SHA = "a" * 64
+SYNTHETIC_TEST_PEM = (
+    "-----BEGIN PRIVATE KEY-----\n"
+    "SYNTHETIC_TEST_ONLY_ED25519_KEY_MATERIAL_NOT_A_REAL_SECRET\n"
+    "-----END PRIVATE KEY-----"
+)
+SYNTHETIC_TEST_JWKS = (
+    '{"keys":[{"kty":"OKP","crv":"Ed25519","use":"sig",'
+    '"kid":"2026-12-primary","x":"SYNTHETIC_TEST_PUBLIC_KEY_MATERIAL"}]}'
+)
 
 
 def _prod_digests() -> dict[str, str]:
@@ -35,10 +45,12 @@ def _prod_api_kwargs(env: str = "production") -> dict[str, object]:
         "llm_api_key": "sk-prod-llm-secret-value",
         "kms_provider": "aws",
         "audit_kms_key_id": "arn:aws:kms:us-east-1:123456789012:key/audit-key",
-        "jwt_local_private_key_pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
-        "jwt_local_public_jwks_json": '{"keys":[{"kty":"OKP","kid":"2026-12-primary"}]}',
+        "jwt_local_private_key_pem": SYNTHETIC_TEST_PEM,
+        "jwt_local_public_jwks_json": SYNTHETIC_TEST_JWKS,
         "auth_hmac_pepper": "super-secret-prod-pepper-value",
         "auth_cookie_secure": True,
+        "cors_allowed_origins": "https://app.aegisgraph.example",
+        "oidc_allowed_redirect_origins": "https://app.aegisgraph.example",
         "nli_model": digests["nli_model"],
         "reranker_model": digests["reranker_model"],
     }
@@ -343,9 +355,9 @@ def test_worker_cli_url_role_embedding_and_origin_validation() -> None:
         ("openai:custom-model@sha256:REPLACE_WITH_DIGEST", "staging"),
     ],
 )
-def test_validate_model_pin_edge_cases(bad_pin: str, env: str) -> None:
+def test_validate_model_pin_edge_cases(bad_pin: str, env: Environment) -> None:
     with pytest.raises(ValueError):
-        validate_model_pin(bad_pin, role="LLM_MODEL_FAST", environment=env)  # type: ignore[arg-type]
+        validate_model_pin(bad_pin, role="LLM_MODEL_FAST", environment=env)
 
 
 @pytest.mark.parametrize(
@@ -705,3 +717,216 @@ def test_worker_outbox_rejects_celery_urls_sharing_auth_redis_instance(
             celery_broker_url="redis://redis-cache:6379/1",
             celery_result_backend=colliding_celery_url,
         )
+
+
+@pytest.mark.parametrize("env", ["development", "staging", "production"])
+@pytest.mark.parametrize(
+    "empty_user_url",
+    [
+        "postgresql+asyncpg://db:5432/aegis",
+        "postgresql+asyncpg://:prod-secret@db:5432/aegis",
+        "postgresql+asyncpg://%20%20:prod-secret@db:5432/aegis",
+    ],
+)
+def test_postgres_role_rejects_empty_username_across_all_environments(
+    env: str, empty_user_url: str
+) -> None:
+    for settings_cls, builder, field_name, expected_match in (
+        (ApiSettings, _prod_api_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerIngestSettings, _prod_ingest_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerOutboxSettings, _prod_outbox_kwargs, "database_outbox_url", "DATABASE_OUTBOX_URL"),
+        (AdminCliSettings, _prod_admin_cli_kwargs, "database_admin_url", "DATABASE_ADMIN_URL"),
+    ):
+        kwargs = (
+            {"environment": "development", field_name: empty_user_url}
+            if env == "development"
+            else {**builder(env), field_name: empty_user_url}
+        )
+        with pytest.raises(ValidationError, match=expected_match):
+            settings_cls(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["development", "staging", "production"])
+@pytest.mark.parametrize("migrator_role", ["aegis_migrator", "aegis%5Fmigrator", "AEGIS_MIGRATOR"])
+def test_admin_cli_rejects_aegis_migrator_role_across_all_environments(
+    env: str, migrator_role: str
+) -> None:
+    url = f"postgresql+asyncpg://{migrator_role}:prod-admin-secret@db:5432/aegis"
+    kwargs = (
+        {"environment": "development", "database_admin_url": url}
+        if env == "development"
+        else {**_prod_admin_cli_kwargs(env), "database_admin_url": url}
+    )
+    with pytest.raises(ValidationError, match="DATABASE_ADMIN_URL"):
+        AdminCliSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["development", "staging", "production"])
+@pytest.mark.parametrize("superuser", ["postgres", "rdsadmin", "cloudsqlsuperuser", "root"])
+def test_postgres_role_rejects_superusers_across_all_services_and_environments(
+    env: str, superuser: str
+) -> None:
+    url = f"postgresql+asyncpg://{superuser}:prod-secret@db:5432/aegis"
+    for settings_cls, builder, field_name, expected_match in (
+        (ApiSettings, _prod_api_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerIngestSettings, _prod_ingest_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerOutboxSettings, _prod_outbox_kwargs, "database_outbox_url", "DATABASE_OUTBOX_URL"),
+        (AdminCliSettings, _prod_admin_cli_kwargs, "database_admin_url", "DATABASE_ADMIN_URL"),
+    ):
+        kwargs = (
+            {"environment": "development", field_name: url}
+            if env == "development"
+            else {**builder(env), field_name: url}
+        )
+        with pytest.raises(ValidationError, match=expected_match):
+            settings_cls(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize("bad_role", ["custom_dba", "azure_pg_admin", "aegis_readonly"])
+def test_postgres_role_enforces_explicit_allowlist_in_staging_and_production(
+    env: str, bad_role: str
+) -> None:
+    url = f"postgresql+asyncpg://{bad_role}:prod-secret@db:5432/aegis"
+    for settings_cls, builder, field_name, expected_match in (
+        (ApiSettings, _prod_api_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerIngestSettings, _prod_ingest_kwargs, "database_url", "DATABASE_URL"),
+        (WorkerOutboxSettings, _prod_outbox_kwargs, "database_outbox_url", "DATABASE_OUTBOX_URL"),
+        (AdminCliSettings, _prod_admin_cli_kwargs, "database_admin_url", "DATABASE_ADMIN_URL"),
+    ):
+        kwargs = {**builder(env), field_name: url}
+        with pytest.raises(ValidationError, match=expected_match):
+            settings_cls(_env_file=None, **kwargs)
+
+
+def test_development_allows_custom_non_privileged_postgres_role() -> None:
+    api = ApiSettings(
+        _env_file=None,
+        environment="development",
+        database_url="postgresql+asyncpg://local_dev_user:dev-pass@localhost:5432/aegis",
+    )
+    assert "local_dev_user" in api.database_url
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize(
+    "bad_pem",
+    [
+        "",
+        "   ",
+        "change-me",
+        "MINIOADMIN",
+        "not-a-pem-key",
+        "-----BEGIN PUBLIC KEY-----\nSYNTHETIC_BODY\n-----END PUBLIC KEY-----",
+        "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\n   \n-----END PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_BODY\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----SYNTHETIC_BODY-----END PRIVATE KEY-----",
+    ],
+)
+def test_api_rejects_invalid_or_placeholder_jwt_pem_in_staging_and_production(
+    env: str, bad_pem: str
+) -> None:
+    kwargs = _prod_api_kwargs(env)
+    kwargs["jwt_local_private_key_pem"] = bad_pem
+    with pytest.raises(ValidationError, match="JWT_LOCAL_PRIVATE_KEY_PEM"):
+        ApiSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_api_accepts_valid_rsa_pem_in_staging_and_production(env: str) -> None:
+    kwargs = _prod_api_kwargs(env)
+    kwargs["jwt_local_algorithm"] = "RS256"
+    kwargs["jwt_local_private_key_pem"] = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "SYNTHETIC_TEST_ONLY_RSA_KEY_MATERIAL_NOT_A_REAL_SECRET\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    settings = ApiSettings(_env_file=None, **kwargs)
+    assert settings.jwt_local_algorithm == "RS256"
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize(
+    "bad_jwks",
+    [
+        "",
+        "   ",
+        "change-me",
+        "minioadmin",
+        "{not-valid-json",
+        "[]",
+        "{}",
+        '{"keys": []}',
+        '{"keys": "not-a-list"}',
+        '{"keys": ["not-a-dict"]}',
+        '{"keys": [{"kty": "OKP"}, 123]}',
+    ],
+)
+def test_api_rejects_invalid_or_placeholder_jwt_jwks_in_staging_and_production(
+    env: str, bad_jwks: str
+) -> None:
+    kwargs = _prod_api_kwargs(env)
+    kwargs["jwt_local_public_jwks_json"] = bad_jwks
+    with pytest.raises(ValidationError, match="JWT_LOCAL_PUBLIC_JWKS_JSON"):
+        ApiSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+@pytest.mark.parametrize(
+    ("field_name", "expected_match"),
+    [
+        ("cors_allowed_origins", "CORS_ALLOWED_ORIGINS"),
+        ("oidc_allowed_redirect_origins", "OIDC_ALLOWED_REDIRECT_ORIGINS"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_origins",
+    [
+        "",
+        "   ",
+        " , , ",
+        "*",
+        "http://app.aegisgraph.example",
+        "http://localhost:5173",
+        "HTTPS://app.aegisgraph.example",
+        "https://*.aegisgraph.example",
+        "https://app.aegisgraph.example, https://*.aegisgraph.example",
+        "https://app.aegisgraph.example/",
+        "https://app.aegisgraph.example/callback",
+        "https://app.aegisgraph.example?next=/",
+        "https://app.aegisgraph.example#frag",
+        "https://app.aegisgraph.example https://other.example",
+        "https://user:pass@app.aegisgraph.example",
+        "https://",
+        "https://.aegisgraph.example",
+        "https://aegisgraph.example:",
+        "https://aegisgraph.example:0",
+        "https://aegisgraph.example:99999",
+        "https://bad_host.aegisgraph.example",
+        "https://[not-ipv6]",
+        "https://[2001:db8::zzzz]",
+        f"https://{'a' * 254}",
+    ],
+)
+def test_api_rejects_insecure_or_malformed_origins_in_staging_and_production(
+    env: str, field_name: str, expected_match: str, bad_origins: str
+) -> None:
+    kwargs = _prod_api_kwargs(env)
+    kwargs[field_name] = bad_origins
+    with pytest.raises(ValidationError, match=expected_match):
+        ApiSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_api_accepts_strict_https_origins_including_ports_and_ipv6(env: str) -> None:
+    kwargs = _prod_api_kwargs(env)
+    origins = "https://app.aegisgraph.example, https://admin.aegisgraph.example:8443, https://[::1]:8443"
+    kwargs["cors_allowed_origins"] = origins
+    kwargs["oidc_allowed_redirect_origins"] = origins
+    settings = ApiSettings(_env_file=None, **kwargs)
+    assert settings.cors_allowed_origins_list == [
+        "https://app.aegisgraph.example",
+        "https://admin.aegisgraph.example:8443",
+        "https://[::1]:8443",
+    ]
