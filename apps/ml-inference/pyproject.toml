@@ -1,0 +1,22 @@
+[project]
+name = "aegis-ml-inference"
+version = "0.1.0"
+description = "AegisGraph stateless synchronous ML inference tier (Presidio NER, reranker, NLI)."
+requires-python = ">=3.12"
+dependencies = [
+    "aegis-core",
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+# Pinned runtime ML dependencies are added after CVE audit in Sprint 1/2 (WBS 4.2.1).
+models = []
+
+[build-system]
+requires = ["setuptools>=75.0,<80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "ml_inference" = "." }
+packages = ["ml_inference"]

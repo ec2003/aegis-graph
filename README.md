@@ -4,11 +4,12 @@
 (PDF, DOCX, XLSX, PPTX, CSV, images) and ask multi-hop questions across text, entities and
 tabular figures — with sentence-level, click-to-verify provenance and strict tenant isolation.
 
-> **Status: specification only.** This repository is a **v1.0 design baseline**. No
-> functional code exists yet: `src/aegis_graph/` currently contains a single placeholder
-> entry point. Every specification in [`docs/`](docs/README.md) is marked
-> `Design Baseline v1.0 — NOT IMPLEMENTED` (with binding decisions in [`docs/adr/`](docs/adr/README.md)
-> marked `Accepted`). See [Roadmap](#roadmap) for what is missing.
+> **Status: Design Baseline v1.0 + Sprint 0 Scaffolding.** The `uv` workspace
+> (`apps/api`, `apps/ml-inference`, `apps/worker`, `apps/web`, `packages/core`), split
+> containers, local Docker Compose stack, Kubernetes base manifests, Tier 1–2/UI CI workflows,
+> `openapi.yaml`, `ontology.yaml`, `prompts/` sync CLI, split `BaseSettings`, and `LLMGateway`
+> are scaffolded. Domain ingestion, auth, retrieval, and agent pipelines are not implemented yet;
+> see [Roadmap](#roadmap) for current state.
 
 ---
 
@@ -100,25 +101,36 @@ aegis-graph/
 ├── SECURITY.md                # vulnerability disclosure + security invariants
 ├── CHANGELOG.md               # released changes (Keep a Changelog)
 ├── CODE_OF_CONDUCT.md
-├── pyproject.toml             # uv_build package & dev tooling config
+├── pyproject.toml             # uv workspace & dev tooling config
+├── uv.lock                    # locked Python dependency graph
 ├── .python-version            # pinned Python 3.12
 ├── .editorconfig              # whitespace/indent rules
 ├── .markdownlint.json         # Markdown style rules
 ├── .env.example               # the authoritative executable environment contract
+├── openapi.yaml               # OpenAPI 3.1.0 machine-readable API contract
+├── ontology.yaml              # canonical KG ontology & entity resolution contract
+├── apps/
+│   ├── api/                   # lightweight FastAPI + SSE service (zero ML weights)
+│   ├── ml-inference/          # stateless synchronous ML RPC tier (ADR-0013)
+│   ├── worker/                # Celery worker (queue_heavy ingest / queue_fast outbox)
+│   └── web/                   # React 19 + TypeScript + Vite SPA + Playwright/axe
+├── packages/core/             # split BaseSettings (config.py) & provider-agnostic LLMGateway
+├── prompts/                   # versioned YAML templates + idempotent Langfuse sync CLI
+├── docker/                    # Dockerfile.{api,inference,worker} & local docker-compose.yml
+├── infra/                     # Kubernetes base manifests & default-deny NetworkPolicies
+├── tests/unit/                # Tier 1 unit & contract tests
 ├── docs/                      # the specification set (see docs/README.md)
 │   └── adr/                   # architecture decision records (0001–0014)
 ├── .github/
 │   ├── pull_request_template.md # PR checklist & verification template
-│   └── workflows/             # docs.yml — documentation integrity gate
+│   └── workflows/             # docs.yml & ci-cd.yml (Tier 1, Tier 2, UI E2E)
 ├── scripts/
 │   └── check-docs.ps1         # documentation integrity gate (7 checks)
-└── src/aegis_graph/           # placeholder package (nothing implemented)
+└── src/aegis_graph/           # legacy placeholder CLI entry point
 ```
 
-The **target** application layout — `apps/api`, `apps/ml-inference`, `apps/worker`, `apps/web`,
-`packages/core`, `prompts/`, `evals/`, `tests/`, `docker/` — is specified in
-[Source Code Documentation.md](docs/Source%20Code%20Documentation.md) §6.1 and is not yet
-created. That gap is deliberate and tracked in the roadmap below.
+The full **target** module layout — including upcoming `packages/core/{security,retrievers,agent,cache,db,observability}`, `evals/`, `tests/integration/`, and `tests/redteam/` — is specified in
+[Source Code Documentation.md](docs/Source%20Code%20Documentation.md) §6.1.
 
 ---
 
@@ -127,15 +139,14 @@ created. That gap is deliberate and tracked in the roadmap below.
 | Phase | State | Evidence |
 | :--- | :--- | :--- |
 | Design baseline v1.0 | **Done** | This documentation suite |
-| Scaffolding: target layout, CI, containers, local compose & DoR contracts | Not started | [WBS Sprint 0 (`1.2.5`, `1.2.6`)](docs/WBS.md) |
+| Scaffolding: target layout, CI, containers, local compose & DoR contracts | **Done (Sprint 0)** | [WBS Sprint 0 (`1.2.3`, `1.2.5`, `1.2.6`)](docs/WBS.md), [openapi.yaml](openapi.yaml), [ontology.yaml](ontology.yaml), [prompts/README.md](prompts/README.md) |
 | Vertical slice: auth, `rag-ml-inference`, ingest/PII vault, hybrid index & ACLs | Not started | [WBS Sprints 1–2](docs/WBS.md) |
 | Multi-hop planner/verifier, checkpoints, DuckDB SQL sandbox, citation lock & sanitizer | Not started | [WBS Sprints 3–4](docs/WBS.md) |
 | Q&A SSE API, feedback/DSAR governance & Tier-3 Ragas CI gate | Not started | [WBS Sprint 5](docs/WBS.md) |
 | Verification & Admin Console SPA (`apps/web`), load benchmarks & red-teaming | Not started | [WBS Sprint 6](docs/WBS.md) |
 | Compliance/DR drills, red-team remediation, canary rollout & sign-off | Not started | [WBS Sprint 7](docs/WBS.md) |
 
-Known documentation gaps — no tutorial/quick start, high-fidelity UI wireframes,
-machine-readable `openapi.yaml`, `ontology.yaml` schema, prompt registry sync contract, and
+Remaining open documentation gaps — no tutorial/quick start, high-fidelity UI wireframes, and
 `$/query` cost model — are listed in
 [`docs/README.md` §6](docs/README.md#6-known-documentation-gaps).
 

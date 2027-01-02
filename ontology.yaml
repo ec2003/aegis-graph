@@ -1,0 +1,214 @@
+# AegisGraph Canonical Knowledge Graph Ontology & Entity Resolution Contract
+# Authoritative version pin matches `.env.example` (`ONTOLOGY_VERSION=2026-01`).
+# Grounded in `docs/Database Design.md` §3 & §9 and `docs/TDD.md` §4.1B & §4.2.
+
+schema_version: "1.0"
+ontology_version: "2026-01"
+last_reviewed: "2026-12-29"
+
+storage_contract:
+  system_of_record: "postgresql"
+  projection_store: "neo4j"
+  entity_key_template: "{tenant_id}:{label}:{normalized_name}"
+  neo4j_relation_projection_key:
+    - "source"
+    - "target"
+    - "relation_type"
+    - "document_id"
+    - "section_id"
+    - "valid_from"
+  alias_isolation:
+    edge_label: "RESOLVES_TO"
+    require_source_document_read_acl: true
+    allow_unguarded_private_aliases_on_shared_entity: false
+  backfill_policy:
+    on_ontology_version_bump: "track_and_reextract_async"
+    preserve_active_version_during_backfill: true
+
+bitemporal_triple_attributes:
+  valid_from:
+    type: "timestamptz"
+    nullable: true
+    description: "Business-time start of the asserted fact (ISO-8601 UTC)."
+  valid_to:
+    type: "timestamptz"
+    nullable: true
+    constraint: "valid_to IS NULL OR valid_from IS NULL OR valid_to >= valid_from"
+    description: "Business-time end of the asserted fact; NULL indicates open-ended validity."
+  recorded_at:
+    type: "timestamptz"
+    nullable: false
+    description: "System-time timestamp when the triple was extracted and persisted."
+  source_version_ids:
+    type: "uuid[]"
+    nullable: false
+    references: "document_versions.version_id"
+    description: "Immutable document version UUIDs evidencing this triple."
+  source_chunk_ids:
+    type: "uuid[]"
+    nullable: false
+    references: "document_chunks.chunk_id"
+    description: "Immutable document chunk UUIDs evidencing this triple."
+  confidence_score:
+    type: "float"
+    nullable: false
+    min: 0.0
+    max: 1.0
+    description: "Extractor confidence score in [0.0, 1.0]."
+
+entity_types:
+  - name: "organization"
+    neo4j_label: "Organization"
+    description: "Legal entity, vendor, customer, business unit, or government agency."
+    normalization: "lowercase_strip_legal_suffixes"
+    exact_id_keys: ["tax_id", "lei", "domain", "duns"]
+  - name: "policy"
+    neo4j_label: "Policy"
+    description: "Internal corporate policy, standard operating procedure, or governance rule."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["policy_code"]
+  - name: "product"
+    neo4j_label: "Product"
+    description: "Commercial product, service tier, SKU, or platform offering."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["sku", "product_code"]
+  - name: "regulation"
+    neo4j_label: "Regulation"
+    description: "External law, statutory framework, compliance standard, or regulatory rule (e.g. HIPAA, GDPR, SOC 2)."
+    normalization: "lowercase_canonical_acronym"
+    exact_id_keys: ["citation_code"]
+  - name: "clause"
+    neo4j_label: "Clause"
+    description: "Named contractual clause, SLA cap, obligation, indemnity, or addendum provision."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["clause_id"]
+  - name: "contract"
+    neo4j_label: "Contract"
+    description: "Executed agreement, master services agreement, SOW, or formal addendum."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["contract_number"]
+  - name: "person"
+    neo4j_label: "Person"
+    description: "Named individual or role holder (masked to PII_PERSON_<hash8> when PII vault is enabled)."
+    normalization: "lowercase_strip_honorifics"
+    exact_id_keys: ["email"]
+    pii_sensitive: true
+  - name: "metric"
+    neo4j_label: "Metric"
+    description: "Defined financial, operational, or SLA measurement (e.g. quarterly penalty cap, ARR)."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["metric_code"]
+  - name: "location"
+    neo4j_label: "Location"
+    description: "Geographic jurisdiction, region, facility, or data residency zone."
+    normalization: "lowercase_iso_region"
+    exact_id_keys: ["iso_code"]
+  - name: "event"
+    neo4j_label: "Event"
+    description: "Dated corporate, compliance, audit, or operational event (e.g. Q3 SLA breach, renewal)."
+    normalization: "lowercase_collapse_whitespace"
+    exact_id_keys: ["event_code"]
+
+relationship_types:
+  - name: "GOVERNED_BY"
+    description: "Entity or contract is subject to a policy, clause, or regulation."
+    source_types: ["organization", "product", "contract", "event", "metric"]
+    target_types: ["policy", "regulation", "clause", "contract"]
+    bitemporal: true
+  - name: "AMENDS"
+    description: "Source document, contract, or clause modifies terms of the target."
+    source_types: ["contract", "clause", "policy", "regulation"]
+    target_types: ["contract", "clause", "policy", "regulation"]
+    bitemporal: true
+  - name: "SUPERSEDES"
+    description: "Source replaces target effective at valid_from."
+    source_types: ["contract", "clause", "policy", "regulation", "product"]
+    target_types: ["contract", "clause", "policy", "regulation", "product"]
+    bitemporal: true
+  - name: "CONTRADICTS"
+    description: "Source asserts a value or obligation incompatible with target across overlapping validity."
+    source_types: ["clause", "policy", "contract", "metric"]
+    target_types: ["clause", "policy", "contract", "metric"]
+    bitemporal: true
+  - name: "IMPLEMENTS"
+    description: "Policy, product, or clause operationalizes a regulation or contract requirement."
+    source_types: ["policy", "product", "clause", "contract"]
+    target_types: ["regulation", "policy", "contract"]
+    bitemporal: true
+  - name: "CITES"
+    description: "Source explicitly references target."
+    source_types: ["policy", "contract", "clause", "regulation"]
+    target_types: ["policy", "contract", "clause", "regulation", "metric"]
+    bitemporal: true
+  - name: "PARTY_TO"
+    description: "Organization or person is a signatory or obligated party to a contract."
+    source_types: ["organization", "person"]
+    target_types: ["contract"]
+    bitemporal: true
+  - name: "PROVIDES"
+    description: "Organization supplies or operates a product or service."
+    source_types: ["organization"]
+    target_types: ["product"]
+    bitemporal: true
+  - name: "DEFINES_METRIC"
+    description: "Clause, policy, or contract establishes a threshold or formula for a metric."
+    source_types: ["clause", "policy", "contract", "regulation"]
+    target_types: ["metric"]
+    bitemporal: true
+  - name: "MEASURED_FOR"
+    description: "Metric or event is measured against an organization, product, or contract."
+    source_types: ["metric", "event"]
+    target_types: ["organization", "product", "contract", "location"]
+    bitemporal: true
+  - name: "OPERATES_IN"
+    description: "Organization or product operates within a jurisdiction or location."
+    source_types: ["organization", "product", "regulation"]
+    target_types: ["location"]
+    bitemporal: true
+  - name: "RELATED_TO"
+    description: "Fallback typed association when a more specific canonical predicate does not apply."
+    source_types: ["*"]
+    target_types: ["*"]
+    bitemporal: true
+
+# Must match `document_links.link_type` CHECK constraint in `docs/Database Design.md` §3 & §9 verbatim.
+document_link_types:
+  - "cites"
+  - "amends"
+  - "supersedes"
+  - "contradicts"
+  - "implements"
+  - "related"
+
+entity_resolution:
+  blocking:
+    same_label_required: true
+    top_k_candidates: 5
+    signals:
+      - "normalized_levenshtein"
+      - "dense_embedding_cosine"
+  exact_identifier_auto_merge:
+    enabled: true
+    identifier_keys:
+      - "tax_id"
+      - "email"
+      - "domain"
+      - "lei"
+      - "contract_number"
+      - "policy_code"
+  thresholds:
+    auto_merge_min: 0.90
+    hitl_review_min: 0.80
+    hitl_review_max: 0.90
+    reject_below: 0.80
+  llm_disambiguation:
+    model_role: "LLM_MODEL_FAST"
+    temperature: 0.0
+    emit_edge_label: "RESOLVES_TO"
+  hitl_queue:
+    table: "entity_merge_candidates"
+    canonical_pair_ordering: "source_entity_id < target_entity_id"
+    statuses:
+      - "pending"
+      - "approved"
+      - "rejected"
