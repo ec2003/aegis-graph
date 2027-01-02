@@ -295,6 +295,8 @@ class TestDockerComposeTopology(unittest.TestCase):
             "mailpit",
             "langfuse",
             "rag-ml-inference",
+            "rag-api",
+            "web",
         )
 
         if compose_data is not None:
@@ -303,6 +305,13 @@ class TestDockerComposeTopology(unittest.TestCase):
                 ports = services[svc_name].get("ports", [])
                 self.assertTrue(ports, f"{svc_name!r} must publish explicit loopback ports")
                 for mapping in ports:
+                    self.assertTrue(
+                        str(mapping).startswith("127.0.0.1:"),
+                        f"{svc_name!r} port {mapping!r} must bind to 127.0.0.1",
+                    )
+
+            for svc_name, svc_cfg in services.items():
+                for mapping in svc_cfg.get("ports", []):
                     self.assertTrue(
                         str(mapping).startswith("127.0.0.1:"),
                         f"{svc_name!r} port {mapping!r} must bind to 127.0.0.1",
@@ -321,6 +330,11 @@ class TestDockerComposeTopology(unittest.TestCase):
                 self.assertIn("127.0.0.1:", blocks[svc_name])
             self.assertIn("auth-net:\n    driver: bridge\n    internal: true", compose_text)
             self.assertIn("inference-net:\n    driver: bridge\n    internal: true", compose_text)
+
+        # Verify compose comments accurately document freshclam local egress vs K8s NetPol.
+        self.assertIn("quarantine-clamav-netpol", compose_text)
+        self.assertIn("freshclam", compose_text)
+        self.assertNotIn("Strictly isolated on quarantine-net", compose_text)
 
 
 class TestWorkspaceAndInfraSkeletons(unittest.TestCase):

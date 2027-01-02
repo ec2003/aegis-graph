@@ -75,6 +75,7 @@ class PromptTemplate:
     def to_langfuse_payload(self) -> dict[str, Any]:
         """Build the Langfuse `/api/public/v2/prompts` chat prompt creation payload."""
         merged_config = dict(self.config)
+        merged_config["aegis_description"] = self.description
         merged_config["aegis_model_role"] = self.model_role
         merged_config["aegis_prompt_version"] = self.version
         merged_config["aegis_ontology_version"] = self.ontology_version
@@ -108,8 +109,11 @@ def compute_content_hash(canonical_data: dict[str, Any]) -> str:
 
 def load_and_validate_template(path: Path) -> PromptTemplate:
     """Load, validate, and hash a single YAML prompt template."""
-    raw_text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(raw_text)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise PromptValidationError(f"{path.name}: invalid UTF-8 or YAML: {exc}.") from exc
     if not isinstance(data, dict):
         raise PromptValidationError(f"{path.name}: top-level YAML document must be a mapping.")
 
@@ -194,11 +198,19 @@ def load_and_validate_template(path: Path) -> PromptTemplate:
             f"{path.name}: declared variables not used in messages: {', '.join(unused)}."
         )
 
+    description_raw = data["description"]
+    if not isinstance(description_raw, str) or not description_raw.strip():
+        raise PromptValidationError(f"{path.name}: description must be a non-empty string.")
+    description = description_raw.strip()
+
+    ontology_version = str(data["ontology_version"]).strip()
+
     canonical_for_hash = {
         "name": name,
         "version": version,
+        "description": description,
         "model_role": model_role,
-        "ontology_version": str(data["ontology_version"]),
+        "ontology_version": ontology_version,
         "kv_prefix_ordered": True,
         "labels": list(labels_raw),
         "config": config_raw,
@@ -211,9 +223,9 @@ def load_and_validate_template(path: Path) -> PromptTemplate:
         path=path,
         name=name,
         version=version,
-        description=str(data["description"]).strip(),
+        description=description,
         model_role=model_role,
-        ontology_version=str(data["ontology_version"]).strip(),
+        ontology_version=ontology_version,
         kv_prefix_ordered=True,
         labels=tuple(labels_raw),
         config=dict(config_raw),

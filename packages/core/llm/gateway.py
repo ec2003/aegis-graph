@@ -299,6 +299,15 @@ def assemble_kv_prefix_messages(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RateLimitReservation:
+    """Opaque handle representing one acquired request + token reservation."""
+
+    reservation_id: int
+    tenant_id: str
+    estimated_tokens: int
+
+
 class TenantRateLimiter:
     """In-process per-tenant 60-second sliding-window RPM and TPM limiter."""
 
@@ -314,15 +323,16 @@ class TenantRateLimiter:
         self._default_rpm = default_rpm_limit
         self._window = window_seconds
         self._clock = clock or time.monotonic
-        self._requests: dict[str, deque[float]] = {}
-        self._tokens: dict[str, deque[tuple[float, int]]] = {}
+        self._next_reservation_id = 0
+        self._requests: dict[str, deque[tuple[float, int]]] = {}
+        self._tokens: dict[str, deque[tuple[float, int, int]]] = {}
         self._lock = asyncio.Lock()
 
     def _prune(self, tenant_id: str, now: float) -> None:
         cutoff = now - self._window
         req_q = self._requests.get(tenant_id)
         if req_q is not None:
-            while req_q and req_q[0] <= cutoff:
+            while req_q and req_q[0][0] <= cutoff:
                 req_q.popleft()
         tok_q = self._tokens.get(tenant_id)
         if tok_q is not None:
@@ -336,7 +346,7 @@ class TenantRateLimiter:
         estimated_tokens: int,
         tpm_limit: int | None = None,
         rpm_limit: int | None = None,
-    ) -> None:
+    ) -> RateLimitReservation:
         """Reserve request and estimated token quota or raise `RateLimitExceededError`."""
         eff_rpm = rpm_limit if rpm_limit is not None else self._default_rpm
         eff_tpm = tpm_limit if tpm_limit is not None else self._default_tpm
@@ -349,7 +359,7 @@ class TenantRateLimiter:
             tok_q = self._tokens.setdefault(tenant_id, deque())
 
             if len(req_q) + 1 > eff_rpm:
-                oldest = req_q[0] if req_q else now
+                oldest = req_q[0][0] if req_q else now
                 retry_after = int(max(1.0, self._window - (now - oldest)))
                 raise RateLimitExceededError(
                     tenant_id=tenant_id,
@@ -358,7 +368,7 @@ class TenantRateLimiter:
                     retry_after_seconds=retry_after,
                 )
 
-            used_tokens = sum(count for _, count in tok_q)
+            used_tokens = sum(count for _, count, _ in tok_q)
             if used_tokens + tokens_needed > eff_tpm:
                 oldest = tok_q[0][0] if tok_q else now
                 retry_after = int(max(1.0, self._window - (now - oldest)))
@@ -369,9 +379,32 @@ class TenantRateLimiter:
                     retry_after_seconds=retry_after,
                 )
 
-            req_q.append(now)
+            self._next_reservation_id += 1
+            reservation_id = self._next_reservation_id
+            req_q.append((now, reservation_id))
             if tokens_needed > 0:
-                tok_q.append((now, tokens_needed))
+                tok_q.append((now, tokens_needed, reservation_id))
+            return RateLimitReservation(
+                reservation_id=reservation_id,
+                tenant_id=tenant_id,
+                estimated_tokens=tokens_needed,
+            )
+
+    async def release(self, reservation: RateLimitReservation) -> None:
+        """Release a previously acquired reservation so failed calls do not retain quota."""
+        async with self._lock:
+            req_q = self._requests.get(reservation.tenant_id)
+            if req_q is not None:
+                for idx, (_, res_id) in enumerate(req_q):
+                    if res_id == reservation.reservation_id:
+                        del req_q[idx]
+                        break
+            tok_q = self._tokens.get(reservation.tenant_id)
+            if tok_q is not None:
+                for idx, (_, _, res_id) in enumerate(tok_q):
+                    if res_id == reservation.reservation_id:
+                        del tok_q[idx]
+                        break
 
     async def reconcile_tokens(
         self,
@@ -387,7 +420,7 @@ class TenantRateLimiter:
         async with self._lock:
             now = self._clock()
             self._prune(tenant_id, now)
-            self._tokens.setdefault(tenant_id, deque()).append((now, delta))
+            self._tokens.setdefault(tenant_id, deque()).append((now, delta, 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,7 +472,10 @@ class LLMGatewayConfig:
 
 
 def _strip_provider_prefix(model_pin: str) -> str:
-    return model_pin.split(":", 1)[1] if ":" in model_pin else model_pin
+    head, sep, tail = model_pin.partition("@sha256:")
+    if ":" in head:
+        head = head.split(":", 1)[1]
+    return f"{head}{sep}{tail}" if sep else head
 
 
 def _estimate_cost_usd(model_pin: str, prompt_tokens: int, completion_tokens: int) -> float:
@@ -527,7 +563,11 @@ class LLMGateway:
         return self._config.embedding_provider.strip().lower() or self._config.llm_provider
 
     def _effective_embedding_api_key(self) -> str:
-        return self._config.embedding_api_key or self._config.llm_api_key
+        return self._config.embedding_api_key or (
+            self._config.llm_api_key
+            if self.effective_embedding_provider() == self._config.llm_provider
+            else ""
+        )
 
     def _base_url_for(self, provider: str) -> str:
         if self._config.llm_base_url.strip() and provider == self._config.llm_provider:
@@ -608,65 +648,71 @@ class LLMGateway:
         est_prompt = _estimate_tokens_from_texts([m.get("content", "") for m in messages])
         est_total = est_prompt + (max_tokens or 512)
 
-        await self._rate_limiter.acquire(
+        reservation = await self._rate_limiter.acquire(
             tenant_id,
             estimated_tokens=est_total,
             tpm_limit=tpm_limit,
             rpm_limit=rpm_limit,
         )
 
-        headers = self.build_request_headers(
-            provider=provider,
-            api_key=self._config.llm_api_key,
-            trace_id=trace_id,
-        )
-        base_url = self._base_url_for(provider)
+        try:
+            headers = self.build_request_headers(
+                provider=provider,
+                api_key=self._config.llm_api_key,
+                trace_id=trace_id,
+            )
+            base_url = self._base_url_for(provider)
 
-        if provider == "anthropic":
-            system_parts = [m["content"] for m in messages if m.get("role") == "system"]
-            non_system = [m for m in messages if m.get("role") != "system"]
-            url = f"{base_url}/messages"
-            payload: dict[str, Any] = {
-                "model": model_id,
-                "messages": non_system,
-                "max_tokens": max_tokens or 1024,
-                "temperature": temperature,
-            }
-            if system_parts:
-                payload["system"] = "\n\n".join(system_parts)
-        else:
-            url = f"{base_url}/chat/completions"
-            payload = {
-                "model": model_id,
-                "messages": list(messages),
-                "temperature": temperature,
-            }
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens
-            if self._config.llm_zero_data_retention and provider in ("openai", "azure-openai"):
-                payload["store"] = False
+            if provider == "anthropic":
+                system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+                non_system = [m for m in messages if m.get("role") != "system"]
+                url = f"{base_url}/messages"
+                payload: dict[str, Any] = {
+                    "model": model_id,
+                    "messages": non_system,
+                    "max_tokens": max_tokens or 1024,
+                    "temperature": temperature,
+                }
+                if system_parts:
+                    payload["system"] = "\n\n".join(system_parts)
+            else:
+                url = f"{base_url}/chat/completions"
+                payload = {
+                    "model": model_id,
+                    "messages": list(messages),
+                    "temperature": temperature,
+                }
+                if max_tokens is not None:
+                    payload["max_tokens"] = max_tokens
+                if self._config.llm_zero_data_retention and provider in ("openai", "azure-openai"):
+                    payload["store"] = False
 
-        started = time.perf_counter()
-        response = await self._http.post(url, json=payload, headers=headers)
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        response.raise_for_status()
-        body = response.json()
+            started = time.perf_counter()
+            response = await self._http.post(url, json=payload, headers=headers)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            response.raise_for_status()
+            body = response.json()
 
-        if provider == "anthropic":
-            blocks = body.get("content", [])
-            text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-            usage_data = body.get("usage", {})
-            prompt_tokens = int(usage_data.get("input_tokens", est_prompt))
-            completion_tokens = int(usage_data.get("output_tokens", 0))
-            finish_reason = str(body.get("stop_reason", "end_turn"))
-        else:
-            choices = body.get("choices", [{}])
-            first = choices[0] if choices else {}
-            text = str(first.get("message", {}).get("content", ""))
-            usage_data = body.get("usage", {})
-            prompt_tokens = int(usage_data.get("prompt_tokens", est_prompt))
-            completion_tokens = int(usage_data.get("completion_tokens", 0))
-            finish_reason = str(first.get("finish_reason", "stop"))
+            if provider == "anthropic":
+                blocks = body.get("content", [])
+                text = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict))
+                usage_data = body.get("usage", {})
+                prompt_tokens = int(usage_data.get("input_tokens", est_prompt))
+                completion_tokens = int(usage_data.get("output_tokens", 0))
+                finish_reason = str(body.get("stop_reason") or "end_turn")
+            else:
+                choices = body.get("choices", [{}])
+                first = choices[0] if choices else {}
+                message = first.get("message")
+                raw_content = message.get("content") if isinstance(message, dict) else None
+                text = "" if raw_content is None else str(raw_content)
+                usage_data = body.get("usage", {})
+                prompt_tokens = int(usage_data.get("prompt_tokens", est_prompt))
+                completion_tokens = int(usage_data.get("completion_tokens", 0))
+                finish_reason = str(first.get("finish_reason") or "stop")
+        except BaseException:
+            await self._rate_limiter.release(reservation)
+            raise
 
         total_tokens = prompt_tokens + completion_tokens
         await self._rate_limiter.reconcile_tokens(
@@ -726,38 +772,42 @@ class LLMGateway:
         target_dims = dimensions or self._config.embedding_dimensions
         est_tokens = _estimate_tokens_from_texts(texts)
 
-        await self._rate_limiter.acquire(
+        reservation = await self._rate_limiter.acquire(
             tenant_id,
             estimated_tokens=est_tokens,
             tpm_limit=tpm_limit,
             rpm_limit=rpm_limit,
         )
 
-        headers = self.build_request_headers(
-            provider=provider,
-            api_key=api_key,
-            trace_id=trace_id,
-        )
-        base_url = self._base_url_for(provider)
-        url = f"{base_url}/embeddings"
-        payload: dict[str, Any] = {
-            "model": _strip_provider_prefix(model_pin),
-            "input": list(texts),
-            "dimensions": target_dims,
-        }
+        try:
+            headers = self.build_request_headers(
+                provider=provider,
+                api_key=api_key,
+                trace_id=trace_id,
+            )
+            base_url = self._base_url_for(provider)
+            url = f"{base_url}/embeddings"
+            payload: dict[str, Any] = {
+                "model": _strip_provider_prefix(model_pin),
+                "input": list(texts),
+                "dimensions": target_dims,
+            }
 
-        started = time.perf_counter()
-        response = await self._http.post(url, json=payload, headers=headers)
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        response.raise_for_status()
-        body = response.json()
+            started = time.perf_counter()
+            response = await self._http.post(url, json=payload, headers=headers)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            response.raise_for_status()
+            body = response.json()
 
-        raw_items = sorted(body.get("data", []), key=lambda item: int(item.get("index", 0)))
-        vectors: list[list[float]] = [
-            [float(x) for x in item.get("embedding", [])[:target_dims]] for item in raw_items
-        ]
-        usage_data = body.get("usage", {})
-        prompt_tokens = int(usage_data.get("prompt_tokens", est_tokens))
+            raw_items = sorted(body.get("data", []), key=lambda item: int(item.get("index", 0)))
+            vectors: list[list[float]] = [
+                [float(x) for x in item.get("embedding", [])[:target_dims]] for item in raw_items
+            ]
+            usage_data = body.get("usage", {})
+            prompt_tokens = int(usage_data.get("prompt_tokens", est_tokens))
+        except BaseException:
+            await self._rate_limiter.release(reservation)
+            raise
 
         await self._rate_limiter.reconcile_tokens(
             tenant_id,

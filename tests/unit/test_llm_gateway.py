@@ -640,3 +640,264 @@ def test_kv_prefix_accepts_valid_json_schema_tools_even_when_description_mention
         user_query="Search contracts",
     )
     assert "## Tool Schemas" in bundle.messages[0]["content"]
+
+
+def test_embed_does_not_leak_llm_api_key_to_different_embedding_provider() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.25] * 1024}],
+                "usage": {"prompt_tokens": 5},
+            },
+        )
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        gw_cross = LLMGateway(
+            LLMGatewayConfig(
+                llm_provider="anthropic",
+                llm_api_key="sk-anthropic-chat-secret",
+                embedding_provider="openai",
+                embedding_api_key="",
+                embedding_dimensions=1024,
+            ),
+            http_client=client,
+        )
+        assert gw_cross._effective_embedding_api_key() == ""
+        await gw_cross.embed(["cross-vendor test"], tenant_id="tenant-cross")
+
+        gw_same = LLMGateway(
+            LLMGatewayConfig(
+                llm_provider="openai",
+                llm_api_key="sk-openai-shared-secret",
+                embedding_provider="openai",
+                embedding_api_key="",
+                embedding_dimensions=1024,
+            ),
+            http_client=client,
+        )
+        assert gw_same._effective_embedding_api_key() == "sk-openai-shared-secret"
+        await gw_same.embed(["same-vendor test"], tenant_id="tenant-same")
+        await client.aclose()
+
+    asyncio.run(_run())
+
+    assert len(captured) == 2
+    assert "sk-anthropic-chat-secret" not in captured[0].headers.get("authorization", "")
+    assert captured[0].headers.get("authorization") == "Bearer "
+    assert captured[1].headers.get("authorization") == "Bearer sk-openai-shared-secret"
+
+
+def test_complete_handles_null_message_content_without_returning_literal_none() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-tool-call",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {"id": "call_1", "type": "function", "function": {"name": "search"}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 12},
+            },
+        )
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        gw = LLMGateway(
+            LLMGatewayConfig(llm_provider="openai"),
+            http_client=client,
+        )
+        result = await gw.complete(
+            ModelRole.FAST,
+            [{"role": "user", "content": "Call a tool"}],
+            tenant_id="tenant-tool",
+        )
+        assert result.content == ""
+        assert result.finish_reason == "tool_calls"
+        await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_complete_and_embed_release_rate_limit_quota_on_failure() -> None:
+    now = [2000.0]
+
+    async def _run() -> None:
+        # 1. complete() releases RPM and TPM on HTTP status error and transport error.
+        complete_attempts = {"count": 0}
+
+        def complete_handler(request: httpx.Request) -> httpx.Response:
+            complete_attempts["count"] += 1
+            if complete_attempts["count"] == 1:
+                return httpx.Response(503, json={"error": "upstream unavailable"})
+            if complete_attempts["count"] == 2:
+                raise httpx.ConnectError("connection reset", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-ok",
+                    "choices": [{"message": {"content": "recovered"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+
+        complete_limiter = TenantRateLimiter(
+            default_tpm_limit=600,
+            default_rpm_limit=1,
+            window_seconds=60.0,
+            clock=lambda: now[0],
+        )
+        complete_client = httpx.AsyncClient(transport=httpx.MockTransport(complete_handler))
+        gw_complete = LLMGateway(
+            LLMGatewayConfig(llm_provider="openai"),
+            http_client=complete_client,
+            rate_limiter=complete_limiter,
+        )
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await gw_complete.complete(
+                ModelRole.FAST,
+                [{"role": "user", "content": "hello"}],
+                tenant_id="tenant-retry",
+            )
+        with pytest.raises(httpx.ConnectError):
+            await gw_complete.complete(
+                ModelRole.FAST,
+                [{"role": "user", "content": "hello"}],
+                tenant_id="tenant-retry",
+            )
+
+        # Must succeed within the same 60s window since failed calls released their quota.
+        ok_resp = await gw_complete.complete(
+            ModelRole.FAST,
+            [{"role": "user", "content": "hello"}],
+            tenant_id="tenant-retry",
+        )
+        assert ok_resp.content == "recovered"
+        # Now the successful call holds the 1 RPM slot, so a follow-up hits the limit.
+        with pytest.raises(RateLimitExceededError):
+            await gw_complete.complete(
+                ModelRole.FAST,
+                [{"role": "user", "content": "hello again"}],
+                tenant_id="tenant-retry",
+            )
+        await complete_client.aclose()
+
+        # 2. embed() releases RPM and TPM on HTTP status error and transport error.
+        embed_attempts = {"count": 0}
+
+        def embed_handler(request: httpx.Request) -> httpx.Response:
+            embed_attempts["count"] += 1
+            if embed_attempts["count"] == 1:
+                return httpx.Response(502, json={"error": "bad gateway"})
+            if embed_attempts["count"] == 2:
+                raise httpx.ReadTimeout("timed out", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"index": 0, "embedding": [0.5] * 64}],
+                    "usage": {"prompt_tokens": 4},
+                },
+            )
+
+        embed_limiter = TenantRateLimiter(
+            default_tpm_limit=10,
+            default_rpm_limit=1,
+            window_seconds=60.0,
+            clock=lambda: now[0],
+        )
+        embed_client = httpx.AsyncClient(transport=httpx.MockTransport(embed_handler))
+        gw_embed = LLMGateway(
+            LLMGatewayConfig(llm_provider="openai", embedding_dimensions=64),
+            http_client=embed_client,
+            rate_limiter=embed_limiter,
+        )
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await gw_embed.embed(["short text"], tenant_id="tenant-embed-retry")
+        with pytest.raises(httpx.ReadTimeout):
+            await gw_embed.embed(["short text"], tenant_id="tenant-embed-retry")
+
+        embed_ok = await gw_embed.embed(["short text"], tenant_id="tenant-embed-retry")
+        assert len(embed_ok.embeddings) == 1
+        with pytest.raises(RateLimitExceededError):
+            await gw_embed.embed(["short text"], tenant_id="tenant-embed-retry")
+        await embed_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_rate_limiter_release_handles_same_timestamp_and_is_idempotent() -> None:
+    now = [3000.0]
+    limiter = TenantRateLimiter(
+        default_tpm_limit=1000,
+        default_rpm_limit=2,
+        window_seconds=60.0,
+        clock=lambda: now[0],
+    )
+
+    async def _run() -> None:
+        res1, res2 = await asyncio.gather(
+            limiter.acquire("tenant-c", estimated_tokens=500),
+            limiter.acquire("tenant-c", estimated_tokens=500),
+        )
+        assert res1.reservation_id != res2.reservation_id
+
+        # Releasing res1 twice frees only res1's 1 RPM + 500 TPM slot.
+        await limiter.release(res1)
+        await limiter.release(res1)
+
+        await limiter.acquire("tenant-c", estimated_tokens=500)
+        with pytest.raises(RateLimitExceededError):
+            await limiter.acquire("tenant-c", estimated_tokens=100)
+
+    asyncio.run(_run())
+
+
+def test_complete_preserves_unprefixed_sha256_model_pin_in_payload() -> None:
+    captured: list[httpx.Request] = []
+    digest_pin = f"gpt-4o-2024-11-20@sha256:{'b' * 64}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-sha",
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        gw = LLMGateway(
+            LLMGatewayConfig(llm_provider="openai", llm_model_fast=digest_pin),
+            http_client=client,
+        )
+        resp = await gw.complete(
+            ModelRole.FAST,
+            [{"role": "user", "content": "ping"}],
+            tenant_id="tenant-sha",
+        )
+        assert resp.content == "ok"
+        await client.aclose()
+
+    asyncio.run(_run())
+
+    payload = json.loads(captured[0].content)
+    assert payload["model"] == digest_pin
+

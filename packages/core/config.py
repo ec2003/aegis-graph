@@ -94,14 +94,38 @@ def validate_model_pin(
     if any(ch.isspace() for ch in pin):
         raise ValueError(f"{role} must not contain whitespace: {pin!r}.")
 
+    sha_match = _SHA256_PIN_RE.search(pin)
+    if sha_match:
+        pin_without_digest = pin[: sha_match.start()]
+        digest: str | None = sha_match.group(1)
+    else:
+        if "@sha256:" in pin.lower():
+            raise ValueError(
+                f"{role} has an invalid @sha256 digest in {pin!r}; "
+                "expected 64 lowercase hex characters (ADR-0005)."
+            )
+        pin_without_digest = pin
+        digest = None
+
     provider_prefix = ""
-    model_body = pin
-    if ":" in pin:
-        prefix, rest = pin.split(":", 1)
+    model_body = pin_without_digest
+    if ":" in pin_without_digest:
+        prefix, rest = pin_without_digest.split(":", 1)
         if not prefix or not rest:
             raise ValueError(f"{role} has malformed provider prefix: {pin!r}.")
         provider_prefix = prefix.lower()
         model_body = rest
+
+    if not model_body:
+        raise ValueError(f"{role} must specify a non-empty model name: {pin!r}.")
+
+    if digest is not None:
+        if digest == "REPLACE_WITH_DIGEST" and environment != "development":
+            raise ValueError(
+                f"{role} uses placeholder digest REPLACE_WITH_DIGEST; "
+                f"a 64-hex sha256 digest is required in {environment} (ADR-0005)."
+            )
+        return pin
 
     normalized_body = model_body.lower()
     if normalized_body in _FLOATING_MODEL_ALIASES or _FLOATING_SUFFIX_RE.search(normalized_body):
@@ -110,28 +134,10 @@ def validate_model_pin(
             "pin to a dated snapshot or @sha256 digest (ADR-0005)."
         )
 
-    sha_match = _SHA256_PIN_RE.search(model_body)
     if provider_prefix == "local":
-        if not sha_match:
-            raise ValueError(
-                f"{role} is a local weight pin and must include @sha256:<digest>: {pin!r}."
-            )
-        digest = sha_match.group(1)
-        if digest == "REPLACE_WITH_DIGEST" and environment != "development":
-            raise ValueError(
-                f"{role} uses placeholder digest REPLACE_WITH_DIGEST; "
-                f"a 64-hex sha256 digest is required in {environment} (ADR-0005)."
-            )
-        return pin
-
-    if sha_match:
-        digest = sha_match.group(1)
-        if digest == "REPLACE_WITH_DIGEST" and environment != "development":
-            raise ValueError(
-                f"{role} uses placeholder digest REPLACE_WITH_DIGEST; "
-                f"a 64-hex sha256 digest is required in {environment} (ADR-0005)."
-            )
-        return pin
+        raise ValueError(
+            f"{role} is a local weight pin and must include @sha256:<digest>: {pin!r}."
+        )
 
     if not _DATED_SNAPSHOT_RE.search(model_body):
         raise ValueError(
@@ -202,14 +208,14 @@ def _validate_postgres_role(
 ) -> None:
     """Reject empty, privileged, or mismatched PostgreSQL roles on service connections (I-2)."""
     parsed = urlsplit(database_url.strip())
-    username = unquote(parsed.username or "").strip().lower()
+    username = unquote(parsed.username or "").strip()
     if not username:
         raise ValueError(
             f"{field_name} must specify an explicit PostgreSQL role username in "
             f"{environment} (I-2)."
         )
-    blocked = set(forbidden_roles) | _SUPERUSER_ROLES
-    if username in blocked:
+    blocked = {role.lower() for role in (set(forbidden_roles) | _SUPERUSER_ROLES)}
+    if username.lower() in blocked:
         raise ValueError(
             f"{field_name} must not use PostgreSQL role {username!r} in {environment} (I-2)."
         )
@@ -423,6 +429,18 @@ def _validate_non_dev_email(
                 field_name="EMAIL_WEBHOOK_SECRET",
                 environment=environment,
             )
+
+
+def _validate_dev_seed_admin(
+    *,
+    dev_seed_admin_enabled: bool,
+    environment: Environment,
+) -> None:
+    """Reject DEV_SEED_ADMIN_ENABLED=true outside development (ADR-0012)."""
+    if dev_seed_admin_enabled and environment != "development":
+        raise ValueError(
+            "DEV_SEED_ADMIN_ENABLED=true is allowed ONLY when ENVIRONMENT=development (ADR-0012)."
+        )
 
 
 def _validate_non_dev_s3_kms(
@@ -706,11 +724,10 @@ class ApiSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin, _LlmGatewayMixin
             environment=self.environment,
         )
 
-        if self.dev_seed_admin_enabled and self.environment != "development":
-            raise ValueError(
-                "DEV_SEED_ADMIN_ENABLED=true is allowed ONLY when ENVIRONMENT=development "
-                "(ADR-0012)."
-            )
+        _validate_dev_seed_admin(
+            dev_seed_admin_enabled=self.dev_seed_admin_enabled,
+            environment=self.environment,
+        )
 
         _validate_non_dev_s3_kms(
             environment=self.environment,
@@ -1027,11 +1044,10 @@ class AdminCliSettings(_BaseAegisSettings, _S3KmsMixin, _EmailMixin):
             environment=self.environment,
         )
         _validate_non_empty_url(self.redis_auth_url, "REDIS_AUTH_URL", ("redis://", "rediss://"))
-        if self.dev_seed_admin_enabled and self.environment != "development":
-            raise ValueError(
-                "DEV_SEED_ADMIN_ENABLED=true is allowed ONLY when ENVIRONMENT=development "
-                "(ADR-0012)."
-            )
+        _validate_dev_seed_admin(
+            dev_seed_admin_enabled=self.dev_seed_admin_enabled,
+            environment=self.environment,
+        )
         _validate_non_dev_s3_kms(
             environment=self.environment,
             kms_provider=self.kms_provider,

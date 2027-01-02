@@ -930,3 +930,84 @@ def test_api_accepts_strict_https_origins_including_ports_and_ipv6(env: str) -> 
         "https://admin.aegisgraph.example:8443",
         "https://[::1]:8443",
     ]
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_postgres_role_preserves_exact_case_for_allowlist(env: str) -> None:
+    for settings_cls, builder, field_name, wrong_case_role, expected_match in (
+        (ApiSettings, _prod_api_kwargs, "database_url", "Aegis_App", "DATABASE_URL"),
+        (ApiSettings, _prod_api_kwargs, "database_url", "AEGIS_APP", "DATABASE_URL"),
+        (WorkerIngestSettings, _prod_ingest_kwargs, "database_url", "Aegis_App", "DATABASE_URL"),
+        (
+            WorkerOutboxSettings,
+            _prod_outbox_kwargs,
+            "database_outbox_url",
+            "Aegis_Outbox_Relay",
+            "DATABASE_OUTBOX_URL",
+        ),
+        (
+            AdminCliSettings,
+            _prod_admin_cli_kwargs,
+            "database_admin_url",
+            "Aegis_Admin",
+            "DATABASE_ADMIN_URL",
+        ),
+    ):
+        kwargs = {
+            **builder(env),
+            field_name: f"postgresql+asyncpg://{wrong_case_role}:prod-secret@db:5432/aegis",
+        }
+        with pytest.raises(ValidationError, match=expected_match):
+            settings_cls(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["development", "staging", "production"])
+@pytest.mark.parametrize("blocked_role", ["POSTGRES", "Root", "RDSADMIN", "AEGIS_ADMIN"])
+def test_postgres_role_blocks_uppercase_and_mixed_case_forbidden_roles(
+    env: str, blocked_role: str
+) -> None:
+    url = f"postgresql+asyncpg://{blocked_role}:prod-secret@db:5432/aegis"
+    kwargs = (
+        {"environment": "development", "database_url": url}
+        if env == "development"
+        else {**_prod_api_kwargs(env), "database_url": url}
+    )
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        ApiSettings(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize("env", ["development", "staging", "production"])
+@pytest.mark.parametrize(
+    "pin",
+    [
+        f"gpt-4o-2024-11-20@sha256:{VALID_SHA}",
+        f"custom-hosted-model@sha256:{VALID_SHA}",
+        f"openai:gpt-4o-2024-11-20@sha256:{VALID_SHA}",
+    ],
+)
+def test_validate_model_pin_accepts_unprefixed_and_prefixed_hosted_digest_pins(
+    env: Environment, pin: str
+) -> None:
+    assert validate_model_pin(pin, role="LLM_MODEL_SYNTH", environment=env) == pin
+
+
+def test_validate_model_pin_unprefixed_digest_edge_cases() -> None:
+    placeholder_pin = "custom-hosted-model@sha256:REPLACE_WITH_DIGEST"
+    assert (
+        validate_model_pin(placeholder_pin, role="LLM_MODEL_FAST", environment="development")
+        == placeholder_pin
+    )
+    for env in ("staging", "production"):
+        with pytest.raises(ValueError, match="REPLACE_WITH_DIGEST"):
+            validate_model_pin(placeholder_pin, role="LLM_MODEL_FAST", environment=env)
+
+    for bad_pin in (
+        f"@sha256:{VALID_SHA}",
+        f"openai:@sha256:{VALID_SHA}",
+        f"local:@sha256:{VALID_SHA}",
+        "gpt-4o-2024-11-20@sha256:not-a-valid-hex-digest",
+        "custom-hosted-model@sha256:1234",
+    ):
+        with pytest.raises(ValueError):
+            validate_model_pin(bad_pin, role="LLM_MODEL_FAST", environment="development")
+

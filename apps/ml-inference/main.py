@@ -75,7 +75,8 @@ def create_app(settings: MlInferenceSettings | None = None) -> FastAPI:
         if active_settings is None:
             active_settings = MlInferenceSettings()
             application.state.settings = active_settings
-        application.state.models = ModelRegistry.from_settings(active_settings)
+        if getattr(application.state, "models", None) is None:
+            application.state.models = ModelRegistry.from_settings(active_settings)
         yield
 
     application = FastAPI(

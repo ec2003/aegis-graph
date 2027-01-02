@@ -141,7 +141,11 @@ services:
     restart: "no"
 
   # Standalone Quarantine Malware Scanner (SyRS §2.1-2.2):
-  # Strictly isolated on quarantine-net with zero DB, Neo4j, Redis, S3/MinIO, KMS, or LLM access.
+  # Isolated on quarantine-net from data-net, auth-net, frontend-net, and inference-net
+  # (zero access to PostgreSQL, Neo4j, Redis, S3/MinIO, KMS, or app services).
+  # In local Compose, quarantine-net stays non-internal so freshclam can fetch signature
+  # updates; Kubernetes infra/k8s/base/network-policies.yaml (quarantine-clamav-netpol)
+  # enforces egress CIDR/port restrictions in staging/production.
   quarantine-clamav:
     image: clamav/clamav:1.4
     restart: unless-stopped
@@ -366,7 +370,7 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
       OIDC_ALLOWED_REDIRECT_ORIGINS: ${OIDC_ALLOWED_REDIRECT_ORIGINS:-http://localhost:5173}
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     networks:
       - frontend-net
       - data-net
@@ -538,7 +542,7 @@ services:
       rag-api:
         condition: service_healthy
     ports:
-      - "5173:8080"
+      - "127.0.0.1:5173:8080"
     networks:
       - frontend-net
     healthcheck:
@@ -558,6 +562,10 @@ networks:
   inference-net:
     driver: bridge
     internal: true
+  # Non-internal bridge in local dev so ClamAV freshclam can fetch signature updates while
+  # remaining isolated from data-net, auth-net, frontend-net, and inference-net (zero access
+  # to databases, Redis, S3/MinIO, or app services). Staging/production egress CIDR/port
+  # restrictions are enforced by infra/k8s/base/network-policies.yaml (quarantine-clamav-netpol).
   quarantine-net:
     driver: bridge
 

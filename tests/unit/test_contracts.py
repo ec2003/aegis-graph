@@ -338,3 +338,105 @@ def test_prompts_sync_negative_validation_and_missing_env_paths(
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     with pytest.raises(RuntimeError, match="LANGFUSE_HOST"):
         sync_mod.sync_prompts(PROMPTS_DIR, dry_run=False)
+
+
+def test_prompts_sync_malformed_yaml_and_invalid_utf8_raise_validation_error(
+    tmp_path: Path,
+) -> None:
+    sync_mod = _load_sync_module()
+
+    malformed_dir = tmp_path / "malformed"
+    malformed_dir.mkdir()
+    malformed_file = malformed_dir / "broken.yaml"
+    malformed_file.write_text("name: [unterminated\n", encoding="utf-8")
+    with pytest.raises(sync_mod.PromptValidationError, match="invalid UTF-8 or YAML"):
+        sync_mod.load_and_validate_template(malformed_file)
+    assert sync_mod.main(["--dir", str(malformed_dir), "--dry-run"]) == 1
+
+    undecodable_dir = tmp_path / "undecodable"
+    undecodable_dir.mkdir()
+    undecodable_file = undecodable_dir / "binary.yaml"
+    undecodable_file.write_bytes(b"\xff\xfe\x00\x80invalid")
+    with pytest.raises(sync_mod.PromptValidationError, match="invalid UTF-8 or YAML"):
+        sync_mod.load_and_validate_template(undecodable_file)
+    assert sync_mod.main(["--dir", str(undecodable_dir), "--dry-run"]) == 1
+
+
+def test_prompts_sync_description_is_hashed_and_included_in_langfuse_payload(
+    tmp_path: Path,
+) -> None:
+    sync_mod = _load_sync_module()
+    template_data: dict[str, Any] = {
+        "name": "desc-test-prompt",
+        "version": "1.0.0",
+        "description": "Original prompt description",
+        "model_role": "LLM_MODEL_FAST",
+        "ontology_version": "2026-01",
+        "kv_prefix_ordered": True,
+        "labels": ["test"],
+        "config": {"temperature": 0.0},
+        "variables": ["query"],
+        "messages": [
+            {"role": "system", "content": "Static system prompt."},
+            {"role": "user", "content": "Query: {{query}}"},
+        ],
+    }
+    prompt_file = tmp_path / "desc_test.yaml"
+    prompt_file.write_text(yaml.safe_dump(template_data), encoding="utf-8")
+
+    t1 = sync_mod.load_and_validate_template(prompt_file)
+    payload1 = t1.to_langfuse_payload()
+    assert payload1["config"]["aegis_description"] == "Original prompt description"
+
+    remote_store: dict[str, dict[str, Any]] = {}
+    posted_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/api/public/v2/prompts/"):
+            name = request.url.path.rsplit("/", 1)[-1]
+            if name in remote_store:
+                return httpx.Response(200, json=remote_store[name])
+            return httpx.Response(404, json={"message": "not found"})
+        if request.method == "POST" and request.url.path == "/api/public/v2/prompts":
+            body = json.loads(request.content)
+            posted_payloads.append(body)
+            remote_store[body["name"]] = body
+            return httpx.Response(201, json=body)
+        return httpx.Response(400, json={"message": "unexpected"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        first = sync_mod.sync_prompts(
+            tmp_path,
+            dry_run=False,
+            langfuse_host="http://langfuse.test",
+            langfuse_public_key="pk-test",
+            langfuse_secret_key="sk-test",
+            http_client=client,
+        )
+        assert [r.action for r in first] == ["upserted"]
+        assert posted_payloads[-1]["config"]["aegis_description"] == "Original prompt description"
+
+        # Editing ONLY description must change the content hash and trigger an upsert.
+        updated_data = dict(template_data, description="Updated prompt description")
+        prompt_file.write_text(yaml.safe_dump(updated_data), encoding="utf-8")
+
+        t2 = sync_mod.load_and_validate_template(prompt_file)
+        assert t2.content_sha256 != t1.content_sha256
+        assert t2.to_langfuse_payload()["config"]["aegis_description"] == (
+            "Updated prompt description"
+        )
+
+        second = sync_mod.sync_prompts(
+            tmp_path,
+            dry_run=False,
+            langfuse_host="http://langfuse.test",
+            langfuse_public_key="pk-test",
+            langfuse_secret_key="sk-test",
+            http_client=client,
+        )
+        assert [r.action for r in second] == ["upserted"]
+        assert len(posted_payloads) == 2
+        assert posted_payloads[-1]["config"]["aegis_description"] == "Updated prompt description"
+    finally:
+        client.close()

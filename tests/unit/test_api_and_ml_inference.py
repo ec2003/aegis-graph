@@ -450,3 +450,30 @@ async def test_ml_inference_lifespan_fails_closed_on_placeholder_digest_in_produ
     summary = registry.health_summary()
     assert set(summary.keys()) == {"ner", "reranker", "nli"}
     assert all(entry["loaded"] is False for entry in summary.values())
+
+
+@pytest.mark.asyncio
+async def test_ml_inference_create_app_builds_model_registry_once_when_settings_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[MlInferenceSettings] = []
+    original_from_settings = ModelRegistry.from_settings
+
+    def tracking_from_settings(cfg: MlInferenceSettings) -> ModelRegistry:
+        calls.append(cfg)
+        return original_from_settings(cfg)
+
+    monkeypatch.setattr(
+        ModelRegistry,
+        "from_settings",
+        classmethod(lambda cls, cfg: tracking_from_settings(cfg)),
+    )
+
+    settings = _prod_ml_settings()
+    app = create_ml_app(settings=settings)
+    assert len(calls) == 1
+    initial_registry = app.state.models
+
+    async with app.router.lifespan_context(app):
+        assert len(calls) == 1
+        assert app.state.models is initial_registry
